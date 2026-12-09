@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { shellSingleQuote } from './executor';
 import type {
   DeployOptions,
   DeployReport,
@@ -18,6 +19,7 @@ export const INSTALL_BIN_PATH = '/opt/tsl-aegis/tsl-aegis-server';
 export const DATA_DIR = '/var/lib/tsl-aegis';
 export const SYSTEMD_UNIT_PATH = '/etc/systemd/system/tsl-aegis.service';
 export const SERVICE_NAME = 'tsl-aegis';
+export const APP_VERSION = '1.0.1';
 
 export function sanitizeDomain(domain: string): string {
   const clean = domain.trim().toLowerCase();
@@ -34,6 +36,14 @@ export function nginxPathsForDomain(domain: string): { available: string; enable
     available: `/etc/nginx/sites-available/${filename}`,
     enabled: `/etc/nginx/sites-enabled/${filename}`,
   };
+}
+
+/**
+ * Formats a systemd EnvironmentFile KEY=VALUE line safely (quoting values with spaces or special chars).
+ */
+export function formatSystemdEnvLine(key: string, value: string): string {
+  const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '');
+  return `${key}="${escaped}"`;
 }
 
 export function buildSystemdUnit(): string {
@@ -139,7 +149,7 @@ export function detectNginxDomainConflicts(grepOutput: string, domain: string): 
     const filePath = line.slice(0, idx);
     const content = line.slice(idx + 1).trim();
     if (content.startsWith('#')) continue;
-    if (filePath.endsWith(expectedOwnFile)) continue; // Own previous config is safe
+    if (filePath.endsWith(expectedOwnFile)) continue;
     const tokens = content.replace(/;/g, ' ').split(/\s+/).map((t) => t.toLowerCase());
     if (tokens.includes('server_name') && tokens.includes(clean)) {
       conflicts.push(`${filePath}: ${content}`);
@@ -175,7 +185,8 @@ export class VPSDeployEngine {
     const nginxRes = await this.executor.exec(`command -v nginx >/dev/null 2>&1 && echo yes || echo no`);
     const certRes = await this.executor.exec(`command -v certbot >/dev/null 2>&1 && echo yes || echo no`);
     const portRes = await this.executor.exec(`ss -tlnH 2>/dev/null | awk '{print $4}' | grep -E ':${port}$' || true`);
-    const ipRes = await this.executor.exec(`hostname -I 2>/dev/null | awk '{print $1}'`);
+    const allIpsRes = await this.executor.exec(`hostname -I 2>/dev/null || true`);
+    const pubIpRes = await this.executor.exec(`curl -fsS -4 --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}'`);
     const existRes = await this.executor.exec(`test -f ${MANIFEST_PATH} && echo yes || echo no`);
 
     const osName = osRes.stdout.trim() || 'Linux';
@@ -188,7 +199,10 @@ export class VPSDeployEngine {
     const hasCertbot = certRes.stdout.trim() === 'yes';
     const existingInstall = existRes.stdout.trim() === 'yes';
     const portInUse = portRes.stdout.trim().length > 0 && !existingInstall;
-    const publicIP = ipRes.stdout.trim();
+
+    const hostIPs = allIpsRes.stdout.trim().split(/\s+/).filter(Boolean);
+    const publicIP = pubIpRes.stdout.trim().split(/\s+/)[0] || hostIPs[0] || '';
+    const candidateIPs = new Set<string>([...hostIPs, ...(publicIP ? [publicIP] : [])]);
 
     if (arch !== 'amd64' && arch !== 'arm64') {
       errors.push(`Unsupported CPU architecture "${archRaw}". Supported: x86_64 (amd64) and aarch64 (arm64).`);
@@ -213,20 +227,25 @@ export class VPSDeployEngine {
     if (domain && domain.trim()) {
       try {
         const clean = sanitizeDomain(domain);
-        const dnsRes = await this.executor.exec(`getent ahosts ${JSON.stringify(clean)} 2>/dev/null | awk '{print $1}' | sort -u || true`);
-        const resolvedIPs = dnsRes.stdout.trim().split('\n').filter(Boolean);
-        const dnsMatchesIP = publicIP !== '' && resolvedIPs.includes(publicIP);
+        const dnsRes = await this.executor.exec(`getent ahosts ${shellSingleQuote(clean)} 2>/dev/null | awk '{print $1}' | sort -u || true`);
+        const resolvedIPs = dnsRes.stdout
+          .trim()
+          .split('\n')
+          .map((line) => line.trim().split(/\s+/)[0])
+          .filter(Boolean);
+        const uniqueResolved = Array.from(new Set(resolvedIPs));
+        const dnsMatchesIP = uniqueResolved.some((ip) => candidateIPs.has(ip));
 
         const grepRes = await this.executor.exec(`grep -rn "server_name" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null || true`);
         const conflicts = detectNginxDomainConflicts(grepRes.stdout, clean);
 
-        const certExistsRes = await this.executor.exec(`test -f /etc/letsencrypt/live/${clean}/fullchain.pem && echo yes || echo no`);
+        const certExistsRes = await this.executor.exec(`test -f ${shellSingleQuote(`/etc/letsencrypt/live/${clean}/fullchain.pem`)} && echo yes || echo no`);
         const existingCert = certExistsRes.stdout.trim() === 'yes';
 
         domainCheck = {
           domain: clean,
           dnsMatchesIP,
-          resolvedIPs,
+          resolvedIPs: uniqueResolved,
           nginxConflict: conflicts.length > 0,
           conflictDetails: conflicts,
           existingCert,
@@ -239,7 +258,7 @@ export class VPSDeployEngine {
           errors.push(`Domain "${clean}" is already claimed by another Nginx server block: ${conflicts[0]}. Refusing to overwrite unrelated site.`);
         }
         if (!dnsMatchesIP) {
-          warnings.push(`DNS for ${clean} resolved to [${resolvedIPs.join(', ') || 'none'}] which may not match VPS IP (${publicIP}). Certbot HTTPS issuance requires DNS to point to this VPS.`);
+          warnings.push(`DNS for ${clean} resolved to [${uniqueResolved.join(', ') || 'none'}] which may not match VPS IP (${publicIP}). Certbot HTTPS issuance requires DNS to point to this VPS.`);
         }
         if (!hasCertbot && !existingCert) {
           warnings.push('Certbot not installed on VPS; Nginx will be configured for HTTP until Certbot is installed.');
@@ -308,10 +327,8 @@ export class VPSDeployEngine {
       const mk = await this.executor.exec(`mkdir -p ${INSTALL_BIN_DIR} /etc/tsl-aegis ${DATA_DIR}/backups && chmod 700 /etc/tsl-aegis ${DATA_DIR}`);
       if (mk.code !== 0) throw new Error(mk.stderr || 'Failed to create directories');
 
-      if (pre.existingInstall) {
-        emit('Stopping existing tsl-aegis service for clean binary upgrade...');
-        await this.executor.exec(`systemctl stop ${SERVICE_NAME} || true`);
-      }
+      // Stop service unconditionally if running so binary replacement never hits ETXTBSY
+      await this.executor.exec(`systemctl stop ${SERVICE_NAME} 2>/dev/null || true`);
 
       emit(`Uploading ${binName} to ${INSTALL_BIN_PATH}...`);
       await this.executor.uploadFile(localBin, INSTALL_BIN_PATH, 0o755);
@@ -320,17 +337,16 @@ export class VPSDeployEngine {
       const jwtSecret = crypto.randomBytes(32).toString('hex');
       const encKey = crypto.randomBytes(32).toString('hex');
       const configBody = [
-        `AEGIS_BIND_ADDR=${bindAddr}`,
-        `AEGIS_DATA_DIR=${DATA_DIR}`,
-        `AEGIS_PUBLIC_URL=${publicURL}`,
-        `AEGIS_JWT_SECRET=${jwtSecret}`,
-        `AEGIS_ENC_KEY=${encKey}`,
-        `AEGIS_BOOTSTRAP_ADMIN_EMAIL=${opts.adminEmail}`,
-        `AEGIS_BOOTSTRAP_ADMIN_PASSWORD=${opts.adminPassword}`,
-        `AEGIS_BOOTSTRAP_ADMIN_NAME=${opts.adminName}`,
+        formatSystemdEnvLine('AEGIS_BIND_ADDR', bindAddr),
+        formatSystemdEnvLine('AEGIS_DATA_DIR', DATA_DIR),
+        formatSystemdEnvLine('AEGIS_PUBLIC_URL', publicURL),
+        formatSystemdEnvLine('AEGIS_JWT_SECRET', jwtSecret),
+        formatSystemdEnvLine('AEGIS_ENC_KEY', encKey),
+        formatSystemdEnvLine('AEGIS_BOOTSTRAP_ADMIN_EMAIL', opts.adminEmail),
+        formatSystemdEnvLine('AEGIS_BOOTSTRAP_ADMIN_PASSWORD', opts.adminPassword),
+        formatSystemdEnvLine('AEGIS_BOOTSTRAP_ADMIN_NAME', opts.adminName),
       ].join('\n') + '\n';
 
-      // Preserve existing secrets on upgrade
       const hasConfig = await this.executor.exec(`test -f ${CONFIG_ENV_PATH} && echo yes || echo no`);
       if (hasConfig.stdout.trim() !== 'yes') {
         emit(`Writing isolated configuration to ${CONFIG_ENV_PATH} (chmod 0600)...`);
@@ -363,7 +379,7 @@ export class VPSDeployEngine {
       const manifest: InstallManifest = {
         product: 'tsl-aegis',
         vendor: 'Thehackitect Solutions Limited',
-        version: '1.0.0',
+        version: APP_VERSION,
         installedAt: new Date().toISOString(),
         port: opts.port,
         domain: opts.domain ? sanitizeDomain(opts.domain) : undefined,
@@ -377,7 +393,9 @@ export class VPSDeployEngine {
       await this.executor.writeText(MANIFEST_PATH, JSON.stringify(manifest, null, 2) + '\n', 0o600);
       resourcesCreated.push(MANIFEST_PATH);
 
-      const health = await this.executor.exec(`curl -fsS http://127.0.0.1:${opts.port}/api/v1/health || true`);
+      const health = await this.executor.exec(
+        `for i in 1 2 3 4 5; do out=$(curl -fsS http://127.0.0.1:${opts.port}/api/v1/health 2>/dev/null) && echo "$out" && break; sleep 1; done`
+      );
       emit(`Health check: ${health.stdout.trim() || 'service starting'}`);
 
       return {
@@ -408,25 +426,25 @@ export class VPSDeployEngine {
     const { available, enabled } = nginxPathsForDomain(cleanDomain);
     emit(`Writing isolated Nginx site ${available}...`);
     await this.executor.writeText(available, buildNginxBlock(cleanDomain, appPort, false), 0o644);
-    await this.executor.exec(`ln -sfn ${JSON.stringify(available)} ${JSON.stringify(enabled)}`);
+    await this.executor.exec(`ln -sfn ${shellSingleQuote(available)} ${shellSingleQuote(enabled)}`);
 
     // Validate Nginx BEFORE reload; rollback ONLY our files on failure
     const test1 = await this.executor.exec(`nginx -t`);
     if (test1.code !== 0) {
-      await this.executor.exec(`rm -f ${JSON.stringify(enabled)} ${JSON.stringify(available)}`);
+      await this.executor.exec(`rm -f ${shellSingleQuote(enabled)} ${shellSingleQuote(available)}`);
       throw new Error(`Nginx config validation failed (rolled back cleanly): ${test1.stderr}`);
     }
     await this.executor.exec(`systemctl reload nginx`);
     emit('Nginx validated (nginx -t) and reloaded for HTTP.');
 
     let sslReady = false;
-    const certCheck = await this.executor.exec(`test -f /etc/letsencrypt/live/${cleanDomain}/fullchain.pem && echo yes || echo no`);
+    const certCheck = await this.executor.exec(`test -f ${shellSingleQuote(`/etc/letsencrypt/live/${cleanDomain}/fullchain.pem`)} && echo yes || echo no`);
     if (certCheck.stdout.trim() === 'yes') {
       sslReady = true;
     } else if (hasCertbot) {
       emit(`Requesting isolated Let's Encrypt TLS certificate for ${cleanDomain}...`);
       const cb = await this.executor.exec(
-        `mkdir -p /var/www/html && certbot certonly --webroot -w /var/www/html -d ${JSON.stringify(cleanDomain)} --non-interactive --agree-tos -m ${JSON.stringify(certEmail)}`
+        `mkdir -p /var/www/html && certbot certonly --webroot -w /var/www/html -d ${shellSingleQuote(cleanDomain)} --non-interactive --agree-tos -m ${shellSingleQuote(certEmail)}`
       );
       if (cb.code === 0) {
         sslReady = true;
@@ -443,11 +461,24 @@ export class VPSDeployEngine {
         emit(`HTTPS enabled and validated for https://${cleanDomain}.`);
         return { available, enabled, url: `https://${cleanDomain}` };
       }
-      // Roll back to HTTP block if SSL reload fails
       await this.executor.writeText(available, buildNginxBlock(cleanDomain, appPort, false), 0o644);
       await this.executor.exec(`systemctl reload nginx`);
     }
     return { available, enabled, url: `http://${cleanDomain}` };
+  }
+
+  async updateManifestDomain(domain: string, available: string, enabled: string): Promise<void> {
+    const res = await this.executor.exec(`cat ${MANIFEST_PATH} 2>/dev/null || true`);
+    if (!res.stdout.trim()) return;
+    try {
+      const m = JSON.parse(res.stdout) as InstallManifest;
+      m.domain = domain;
+      m.nginxAvailable = available;
+      m.nginxEnabled = enabled;
+      await this.executor.writeText(MANIFEST_PATH, JSON.stringify(m, null, 2) + '\n', 0o600);
+    } catch {
+      // ignore malformed manifest
+    }
   }
 
   async serverAction(action: 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'diagnose' | 'backup'): Promise<{ ok: boolean; output: string; active?: boolean }> {
@@ -518,7 +549,6 @@ export class VPSDeployEngine {
     }
     const m = JSON.parse(res.stdout) as InstallManifest;
 
-    // Validate every path starts with an allowed TSL Aegis prefix before touching it
     const isSafePath = (p: string) =>
       p.startsWith('/opt/tsl-aegis') ||
       p.startsWith('/etc/tsl-aegis') ||
@@ -542,20 +572,20 @@ export class VPSDeployEngine {
         logs.push(`SKIPPED unsafe path outside TSL Aegis namespace: ${t}`);
         continue;
       }
-      await this.executor.exec(`rm -f ${JSON.stringify(t)}`);
+      await this.executor.exec(`rm -f ${shellSingleQuote(t)}`);
       removed.push(t);
       logs.push(`Removed ${t}`);
     }
 
     for (const d of m.directories) {
       if (!isSafePath(d)) continue;
-      await this.executor.exec(`rm -rf ${JSON.stringify(d)}`);
+      await this.executor.exec(`rm -rf ${shellSingleQuote(d)}`);
       removed.push(d);
       logs.push(`Removed directory ${d}`);
     }
 
     if (deleteData && isSafePath(m.dataDir)) {
-      await this.executor.exec(`rm -rf ${JSON.stringify(m.dataDir)}`);
+      await this.executor.exec(`rm -rf ${shellSingleQuote(m.dataDir)}`);
       removed.push(m.dataDir);
       logs.push(`Removed data directory ${m.dataDir}`);
     } else {

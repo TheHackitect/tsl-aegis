@@ -4,7 +4,7 @@ import type { DeployOptions, SSHConnectionConfig } from './deployer/types';
 contextBridge.exposeInMainWorld('aegisDesktop', {
   isDesktop: true,
   platform: process.platform,
-  appVersion: '1.0.0',
+  appVersion: '1.0.1',
   preflightCheck: (ssh: SSHConnectionConfig, port: number, domain?: string) =>
     ipcRenderer.invoke('aegis:preflight', ssh, port, domain),
   deployServer: (opts: DeployOptions) =>

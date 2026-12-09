@@ -80,7 +80,9 @@ ipcMain.handle('aegis:update-domain', async (_ev, ssh: SSHConnectionConfig, doma
     if (pre.domainCheck?.nginxConflict) {
       return { success: false, serverUrl: '', resourcesCreated: [], logs, error: pre.errors.join(' | ') };
     }
-    const res = await engine.configureIsolatedDomain(sanitizeDomain(domain), certEmail, port, pre.hasCertbot, emit);
+    const clean = sanitizeDomain(domain);
+    const res = await engine.configureIsolatedDomain(clean, certEmail, port, pre.hasCertbot, emit);
+    await engine.updateManifestDomain(clean, res.available, res.enabled);
     return { success: true, serverUrl: res.url, resourcesCreated: [res.available, res.enabled], logs };
   });
 });

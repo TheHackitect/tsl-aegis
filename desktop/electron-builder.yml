@@ -1,5 +1,5 @@
 appId: site.tslweb.aegis.desktop
-productName: TSL Aegis Desktop
+productName: TSL-Aegis-Desktop
 copyright: Copyright © 2026 Thehackitect Solutions Limited (https://tslweb.site)
 npmRebuild: false
 directories:
@@ -15,11 +15,17 @@ extraResources:
 linux:
   executableName: tsl-aegis-desktop
   artifactName: tsl-aegis-desktop-${version}-${arch}.${ext}
+  desktop:
+    entry:
+      Name: TSL Aegis Desktop
+      Comment: TSL Aegis Desktop Controller & Automated VPS Deployment Manager — Thehackitect Solutions Limited
   target:
     - AppImage
     - deb
   category: Utility
   maintainer: Thehackitect Solutions Limited <dev@tslweb.site>
+deb:
+  afterInstall: build/after-install.sh
 win:
   target:
     - nsis
