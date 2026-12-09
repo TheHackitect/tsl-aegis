@@ -8,6 +8,7 @@ import (
 
 	"github.com/TheHackitect/tsl-aegis/server/internal/mailer"
 	"github.com/TheHackitect/tsl-aegis/server/internal/security"
+	"github.com/TheHackitect/tsl-aegis/server/internal/storage"
 )
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +197,7 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if list == nil {
-		list = nil
+		list = make([]storage.BackupInfo, 0)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"backups": list})
 }

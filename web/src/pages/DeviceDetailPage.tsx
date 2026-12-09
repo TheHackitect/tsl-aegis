@@ -31,6 +31,8 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   const [activeSession, setActiveSession] = useState<RemoteSession | null>(null);
   const [resolution, setResolution] = useState('720p');
   const [fps, setFps] = useState(10);
+  const [telemetrySec, setTelemetrySec] = useState(30);
+  const [locationSec, setLocationSec] = useState(60);
   const [notice, setNotice] = useState('');
 
   const loadAll = async () => {
@@ -44,6 +46,11 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
       ]);
       setDevice(dRes.device);
       if (dRes.device.lost_message) setLostMessage(dRes.device.lost_message);
+      try {
+        const pol = JSON.parse(dRes.device.policy_json || '{}');
+        if (typeof pol.telemetry_interval_sec === 'number') setTelemetrySec(pol.telemetry_interval_sec);
+        if (typeof pol.location_interval_sec === 'number') setLocationSec(pol.location_interval_sec);
+      } catch {}
       setTelemetry(tRes.telemetry || []);
       setLocations(lRes.locations || []);
       setCommands(cRes.commands || []);
@@ -176,7 +183,7 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               )}
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {device.manufacturer} {device.model} • {device.os_version} ({device.arch}) • Patch {device.security_patch || 'N/A'} • IP {device.last_ip || 'N/A'}
+              {device.manufacturer} {device.model} • {device.os_version} ({device.arch}) • Patch {device.security_patch || 'N/A'} • App v{device.app_version || '1.0.0'} • IP {device.last_ip || 'N/A'}
             </p>
           </div>
         </div>
@@ -469,8 +476,54 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
           </div>
 
           <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-            <h3 className="text-sm font-semibold flex items-center gap-2"><ShieldAlert className="w-4 h-4 text-amber-400" /> Device Lifecycle & Credentials</h3>
-            <p className="text-xs text-slate-400">
+            <h3 className="text-sm font-semibold flex items-center gap-2"><ShieldAlert className="w-4 h-4 text-amber-400" /> Sync Policy & Credentials</h3>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="text-slate-400">Telemetry Interval (sec)</label>
+                <input
+                  type="number"
+                  min={15}
+                  max={3600}
+                  value={telemetrySec}
+                  onChange={(e) => setTelemetrySec(Number(e.target.value))}
+                  className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Location Interval (sec)</label>
+                <input
+                  type="number"
+                  min={15}
+                  max={3600}
+                  value={locationSec}
+                  onChange={(e) => setLocationSec(Number(e.target.value))}
+                  className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5"
+                />
+              </div>
+            </div>
+            <button
+              onClick={async () => {
+                const policyJson = JSON.stringify({
+                  telemetry_interval_sec: Math.max(15, Math.min(3600, telemetrySec)),
+                  location_interval_sec: Math.max(15, Math.min(3600, locationSec)),
+                });
+                await apiFetch(`/api/v1/devices/${deviceId}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({ policy_json: policyJson }),
+                });
+                setNotice('Sync policy updated and pushed to device.');
+                loadAll();
+              }}
+              className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
+            >
+              Save & Push Policy
+            </button>
+            {device.identity_hash && (
+              <div className="text-[11px] font-mono text-slate-500 break-all">
+                Identity Hash: {device.identity_hash.slice(0, 24)}…
+              </div>
+            )}
+            <p className="text-xs text-slate-400 pt-2 border-t border-slate-200 dark:border-slate-800">
               Revoking a device immediately invalidates its HMAC secret and terminates active WebSocket sessions. Deleting permanently removes telemetry and history.
             </p>
             <div className="flex flex-wrap gap-2">

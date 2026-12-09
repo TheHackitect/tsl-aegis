@@ -22,9 +22,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import site.tslweb.aegis.client.BuildConfig
 import site.tslweb.aegis.client.admin.AegisDeviceAdminReceiver
 import site.tslweb.aegis.client.core.AegisPrefs
 import site.tslweb.aegis.client.core.RootInspector
+import site.tslweb.aegis.client.core.TelemetryCollector
 import site.tslweb.aegis.client.service.AegisAgentService
 
 class MainActivity : AppCompatActivity() {
@@ -33,6 +35,7 @@ class MainActivity : AppCompatActivity() {
     private val http = OkHttpClient()
 
     private lateinit var statusView: TextView
+    private lateinit var feedbackView: TextView
     private lateinit var serverInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var nameInput: EditText
@@ -40,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var consentText: TextView
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        setFeedback("Runtime permissions updated.")
         refreshStatus()
     }
 
@@ -53,9 +57,10 @@ class MainActivity : AppCompatActivity() {
                 putExtra("data", res.data)
             }
             ContextCompat.startForegroundService(this, i)
-            Toast.makeText(this, "Authorized live screen assistance started.", Toast.LENGTH_SHORT).show()
+            setFeedback("Authorized live screen assistance started.")
         } else if (sid != null) {
             sendDecision(sid, false)
+            setFeedback("Screen assistance request denied.")
         }
         refreshStatus()
     }
@@ -92,6 +97,16 @@ class MainActivity : AppCompatActivity() {
         try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
     }
 
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun setFeedback(msg: String) {
+        feedbackView.text = msg
+        feedbackView.visibility = if (msg.isBlank()) TextView.GONE else TextView.VISIBLE
+    }
+
     private fun buildUI() {
         val scroll = ScrollView(this).apply { setBackgroundColor(0xFF020617.toInt()) }
         val root = LinearLayout(this).apply {
@@ -109,7 +124,7 @@ class MainActivity : AppCompatActivity() {
             text = "Thehackitect Solutions Limited • https://tslweb.site"
             textSize = 12f
             setTextColor(0xFF94A3B8.toInt())
-            setPadding(0, 4, 0, 28)
+            setPadding(0, 4, 0, 24)
         })
 
         // Status Card
@@ -120,6 +135,16 @@ class MainActivity : AppCompatActivity() {
             setPadding(32, 28, 32, 28)
         }
         root.addView(statusView)
+
+        // Inline discreet feedback bar (replaces noisy system toasts)
+        feedbackView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFF7DD3FC.toInt())
+            setBackgroundColor(0xFF0C4A6E.toInt())
+            setPadding(24, 16, 24, 16)
+            visibility = TextView.GONE
+        }
+        root.addView(feedbackView)
 
         // Incoming Remote Assistance Consent Banner (visible only when requested)
         consentBox = LinearLayout(this).apply {
@@ -177,12 +202,15 @@ class MainActivity : AppCompatActivity() {
         })
 
         // Transparency & Consent Toggles
-        root.addView(sectionHeader("Permissions & Transparent Controls"))
+        root.addView(sectionHeader("Permissions & Owner Controls"))
         root.addView(Switch(this).apply {
             text = "Allow Authorized Location & Geofencing"
             setTextColor(0xFFE2E8F0.toInt())
             isChecked = prefs.locationEnabled
-            setOnCheckedChangeListener { _, checked -> prefs.locationEnabled = checked }
+            setOnCheckedChangeListener { _, checked ->
+                prefs.locationEnabled = checked
+                setFeedback(if (checked) "Location reporting enabled." else "Location reporting paused.")
+            }
         })
         root.addView(Switch(this).apply {
             text = "Authorize Audited Root (su) Diagnostics"
@@ -192,18 +220,22 @@ class MainActivity : AppCompatActivity() {
                 prefs.rootShellAuthorized = checked
                 if (checked) {
                     scope.launch(Dispatchers.IO) {
-                        val st = RootInspector.detectRootStatus()
+                        val st = RootInspector.detectRootStatus(allowSuProbe = true, forceRefresh = true)
                         withContext(Dispatchers.Main) {
-                            Toast.makeText(this@MainActivity, "Root status: $st", Toast.LENGTH_SHORT).show()
+                            setFeedback("Root diagnostics verified once: $st (cached — no periodic su polling).")
                             refreshStatus()
                         }
                     }
+                } else {
+                    RootInspector.clearCache()
+                    setFeedback("Root shell execution disabled.")
+                    refreshStatus()
                 }
             }
         })
 
         root.addView(Button(this).apply {
-            text = "Request Runtime Permissions (Location / Notifications)"
+            text = "Request Runtime Permissions (Location / Camera / Audio)"
             setOnClickListener {
                 val perms = mutableListOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
@@ -237,9 +269,15 @@ class MainActivity : AppCompatActivity() {
         })
 
         root.addView(Button(this).apply {
+            text = "Release Device Owner (Owner Migration / Uninstall)"
+            setOnClickListener { confirmReleaseDeviceOwner() }
+        })
+
+        root.addView(Button(this).apply {
             text = "Stop Active Screen/Media Session"
             setOnClickListener {
                 startService(Intent(this@MainActivity, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_STOP_SCREEN))
+                setFeedback("Active remote assistance session stopped.")
                 refreshStatus()
             }
         })
@@ -250,7 +288,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "v1.0.0 • Apache-2.0 • Thehackitect Solutions Limited"
+            text = "v${BuildConfig.VERSION_NAME} • Apache-2.0 • Thehackitect Solutions Limited"
             textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(0xFF64748B.toInt())
@@ -258,6 +296,26 @@ class MainActivity : AppCompatActivity() {
         })
 
         setContentView(scroll)
+    }
+
+    private fun confirmReleaseDeviceOwner() {
+        if (!AegisDeviceAdminReceiver.isDeviceOwner(this)) {
+            setFeedback("App is not currently provisioned as Device Owner.")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Release Device Owner?")
+            .setMessage(
+                "This clears anti-tamper policies (uninstall block, factory reset block, safe boot block) " +
+                "and releases Device Owner status so you can uninstall or migrate this device. Continue?"
+            )
+            .setPositiveButton("Release") { _, _ ->
+                val (_, msg) = AegisDeviceAdminReceiver.releaseDeviceOwner(this)
+                setFeedback(msg)
+                refreshStatus()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun sectionHeader(title: String): TextView = TextView(this).apply {
@@ -268,17 +326,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStatus() {
-        val rootStatus = if (RootInspector.hasSuBinary()) "su binary present" else "Standard (non-root)"
+        val rootStatus = RootInspector.detectRootStatus(allowSuProbe = false)
         val adminActive = AegisDeviceAdminReceiver.isAdminActive(this)
         val devOwner = AegisDeviceAdminReceiver.isDeviceOwner(this)
+        val certShort = TelemetryCollector.getSigningCertSha256(this).take(12).ifEmpty { "unknown" }
         val conn = if (AegisAgentService.isConnected) "ONLINE (Connected)" else if (prefs.isEnrolled) "Enrolled (Reconnecting)" else "Not Enrolled"
 
         statusView.text = buildString {
             appendLine("Status: $conn")
+            appendLine("Version: v${BuildConfig.VERSION_NAME} (Cert: $certShort)")
             appendLine("Device ID: ${prefs.deviceId.ifEmpty { "—" }}")
             appendLine("Model: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
             appendLine("Privilege Mode: $rootStatus (Root Shell: ${if (prefs.rootShellAuthorized) "Authorized" else "Disabled"})")
             appendLine("Device Admin: ${if (adminActive) "Active" else "Not Enabled"} | Device Owner: ${if (devOwner) "PROTECTED" else "Not Provisioned"}")
+            appendLine("Sync Policy: Telemetry ${prefs.telemetryIntervalSec}s | Location ${prefs.locationIntervalSec}s")
+            appendLine("Last Activity: ${AegisAgentService.lastEventSummary}")
             if (prefs.lostMode) appendLine("LOST MODE: ${prefs.lostMessage}")
         }.trim()
 
@@ -318,11 +380,13 @@ class MainActivity : AppCompatActivity() {
         val token = tokenInput.text.toString().trim()
         val label = nameInput.text.toString().trim().ifEmpty { Build.MODEL }
         if (url.isEmpty() || token.isEmpty()) {
-            Toast.makeText(this, "Enter both Server URL and Enrollment Token.", Toast.LENGTH_SHORT).show()
+            setFeedback("Enter both Server URL and Enrollment Token.")
             return
         }
+        setFeedback("Enrolling device with $url ...")
         scope.launch(Dispatchers.IO) {
             try {
+                val rootStatus = RootInspector.detectRootStatus(allowSuProbe = prefs.rootShellAuthorized)
                 val payload = JSONObject().apply {
                     put("enrollment_token", token)
                     put("name", label)
@@ -332,9 +396,10 @@ class MainActivity : AppCompatActivity() {
                     put("os_version", "Android ${Build.VERSION.RELEASE}")
                     put("security_patch", Build.VERSION.SECURITY_PATCH)
                     put("arch", Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
-                    put("root_status", RootInspector.detectRootStatus())
+                    put("root_status", rootStatus)
                     put("device_owner", AegisDeviceAdminReceiver.isDeviceOwner(this@MainActivity))
-                    put("app_version", "1.0.0")
+                    put("app_version", BuildConfig.VERSION_NAME)
+                    put("identity_hash", TelemetryCollector.computeIdentityHash(this@MainActivity))
                 }
                 val req = Request.Builder()
                     .url("$url/api/v1/device/enroll")
@@ -344,7 +409,7 @@ class MainActivity : AppCompatActivity() {
                     val raw = resp.body?.string() ?: ""
                     if (!resp.isSuccessful) {
                         withContext(Dispatchers.Main) {
-                            Toast.makeText(this@MainActivity, "Enroll failed (${resp.code}): $raw", Toast.LENGTH_LONG).show()
+                            setFeedback("Enroll failed (${resp.code}): $raw")
                         }
                         return@launch
                     }
@@ -355,13 +420,13 @@ class MainActivity : AppCompatActivity() {
                     prefs.deviceName = label
                     withContext(Dispatchers.Main) {
                         ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, AegisAgentService::class.java))
-                        Toast.makeText(this@MainActivity, "Enrolled! Protection service active.", Toast.LENGTH_SHORT).show()
+                        setFeedback("Enrolled successfully! Quiet background protection service active.")
                         refreshStatus()
                     }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "Connection error: ${e.message}", Toast.LENGTH_LONG).show()
+                    setFeedback("Connection error: ${e.message}")
                 }
             }
         }
@@ -369,20 +434,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun showGuideDialog() {
         val text = """
-            TSL Aegis Client — Operator Guide
+            TSL Aegis Client v${BuildConfig.VERSION_NAME} — Operator Guide
             Thehackitect Solutions Limited (https://tslweb.site)
 
             1. Enrollment:
                Generate an enrollment token in the TSL Aegis Desktop Controller or Web Portal, enter your server URL + token above, and tap Enroll.
 
-            2. Transparent Privacy & Consent:
-               - A persistent notification always displays your connection and active session status.
-               - Screen streaming, camera, and audio sessions require your explicit approval on-device.
+            2. Quiet Operation & Server Event Logging:
+               - Operational telemetry, connection changes, and security events are logged directly to your self-hosted server.
+               - Root status is verified once when authorized (never polled on telemetry ticks) to avoid repeated Magisk superuser toasts.
+               - Screen streaming, camera, and audio sessions always require your explicit approval on-device.
 
             3. Anti-Tamper Device Owner Setup:
-               To block software factory resets, safe-boot bypass, and unauthorized app uninstalls, provision Device Owner via ADB (on a fresh/account-free device):
+               To block software factory resets, safe-boot bypass, and unauthorized app uninstalls, provision Device Owner via ADB (on an account-free device):
                  adb shell dpm set-device-owner site.tslweb.aegis.client/.admin.AegisDeviceAdminReceiver
                Then tap "Apply Device Owner Anti-Tamper Hardening".
+               Use "Release Device Owner" whenever you legitimately want to unenroll or uninstall.
 
             4. Realistic Security Limits:
                No Android app can permanently block physical bootloader flashing or hardware EDL/BROM intervention. Keep your device ID and recovery backups safe.

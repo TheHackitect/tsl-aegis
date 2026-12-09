@@ -2,10 +2,24 @@ package site.tslweb.aegis.client.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class AegisPrefs(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("tsl_aegis_client_prefs", Context.MODE_PRIVATE)
+
+    companion object {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "tsl_aegis_device_secret_key_v1"
+        private const val ENC_PREFIX = "enc:v1:"
+    }
 
     var serverUrl: String
         get() = prefs.getString("server_url", "")?.trimEnd('/') ?: ""
@@ -16,8 +30,26 @@ class AegisPrefs(context: Context) {
         set(v) = prefs.edit().putString("device_id", v).apply()
 
     var deviceSecret: String
-        get() = prefs.getString("device_secret", "") ?: ""
-        set(v) = prefs.edit().putString("device_secret", v).apply()
+        get() {
+            val raw = prefs.getString("device_secret", "") ?: ""
+            if (raw.isEmpty()) return ""
+            if (raw.startsWith(ENC_PREFIX)) {
+                return decryptSecret(raw.removePrefix(ENC_PREFIX)) ?: ""
+            }
+            // Seamless one-time migration from legacy plaintext secret to Keystore-encrypted storage
+            encryptSecret(raw)?.let { enc ->
+                prefs.edit().putString("device_secret", ENC_PREFIX + enc).apply()
+            }
+            return raw
+        }
+        set(v) {
+            if (v.isEmpty()) {
+                prefs.edit().remove("device_secret").apply()
+                return
+            }
+            val stored = encryptSecret(v)?.let { ENC_PREFIX + it } ?: v
+            prefs.edit().putString("device_secret", stored).apply()
+        }
 
     var deviceName: String
         get() = prefs.getString("device_name", android.os.Build.MODEL) ?: android.os.Build.MODEL
@@ -39,10 +71,70 @@ class AegisPrefs(context: Context) {
         get() = prefs.getString("lost_message", "") ?: ""
         set(v) = prefs.edit().putString("lost_message", v).apply()
 
+    var telemetryIntervalSec: Int
+        get() = prefs.getInt("telemetry_interval_sec", 30).coerceIn(15, 3600)
+        set(v) = prefs.edit().putInt("telemetry_interval_sec", v.coerceIn(15, 3600)).apply()
+
+    var locationIntervalSec: Int
+        get() = prefs.getInt("location_interval_sec", 60).coerceIn(15, 3600)
+        set(v) = prefs.edit().putInt("location_interval_sec", v.coerceIn(15, 3600)).apply()
+
     val isEnrolled: Boolean
         get() = serverUrl.isNotEmpty() && deviceId.isNotEmpty() && deviceSecret.isNotEmpty()
 
     fun clearEnrollment() {
         prefs.edit().remove("device_id").remove("device_secret").apply()
+    }
+
+    private fun getOrCreateKey(): SecretKey? {
+        return try {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            (ks.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+                val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+                val spec = KeyGenParameterSpec.Builder(
+                    KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+                kg.init(spec)
+                kg.generateKey()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encryptSecret(plain: String): String? {
+        return try {
+            val key = getOrCreateKey() ?: return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(ct, 0, combined, iv.size, ct.size)
+            Base64.encodeToString(combined, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun decryptSecret(encoded: String): String? {
+        return try {
+            val key = getOrCreateKey() ?: return null
+            val combined = Base64.decode(encoded, Base64.NO_WRAP)
+            if (combined.size <= 12) return null
+            val iv = combined.copyOfRange(0, 12)
+            val ct = combined.copyOfRange(12, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
     }
 }

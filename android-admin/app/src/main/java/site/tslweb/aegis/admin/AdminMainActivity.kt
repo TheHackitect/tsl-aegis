@@ -16,6 +16,7 @@ import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import site.tslweb.aegis.admin.BuildConfig
 import java.util.concurrent.TimeUnit
 
 /**
@@ -103,10 +104,14 @@ class AdminMainActivity : AppCompatActivity() {
             setPadding(24, 24, 24, 16)
         }
         topBar.addView(TextView(this).apply {
-            text = "TSL Aegis Admin"
+            text = "TSL Aegis Admin v${BuildConfig.VERSION_NAME}"
             textSize = 15f
             setTextColor(0xFF38BDF8.toInt())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topBar.addView(Button(this).apply {
+            text = "Reload"
+            setOnClickListener { webView.reload() }
         })
         topBar.addView(Button(this).apply {
             text = "Switch Server"

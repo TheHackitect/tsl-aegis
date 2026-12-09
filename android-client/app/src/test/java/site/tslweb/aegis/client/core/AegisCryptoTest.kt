@@ -2,6 +2,7 @@ package site.tslweb.aegis.client.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AegisCryptoTest {
@@ -23,5 +24,12 @@ class AegisCryptoTest {
             """{"ok":true}""".toByteArray(Charsets.UTF_8)
         )
         assertNotEquals(sig1, sigWrong)
+    }
+
+    @Test
+    fun passiveRootDetectionDoesNotSpawnSu() {
+        RootInspector.clearCache()
+        val st = RootInspector.detectRootStatus(allowSuProbe = false)
+        assertTrue(st == "unrooted" || st == "su_available")
     }
 }

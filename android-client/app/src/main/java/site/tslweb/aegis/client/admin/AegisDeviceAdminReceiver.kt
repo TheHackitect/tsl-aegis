@@ -55,5 +55,28 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
                 false to "Hardening error: ${e.message}"
             }
         }
+
+        /**
+         * Cleanly removes Device Owner restrictions and releases Device Owner status on explicit owner request.
+         * Ensures the device owner always retains ultimate control for unenrollment or migration.
+         */
+        @Suppress("DEPRECATION")
+        fun releaseDeviceOwner(context: Context): Pair<Boolean, String> {
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            val admin = componentName(context)
+            if (!dpm.isDeviceOwnerApp(context.packageName)) {
+                return false to "App is not currently set as Device Owner."
+            }
+            return try {
+                try { dpm.setUninstallBlocked(admin, context.packageName, false) } catch (_: Exception) {}
+                try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_FACTORY_RESET) } catch (_: Exception) {}
+                try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT) } catch (_: Exception) {}
+                try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_USER) } catch (_: Exception) {}
+                dpm.clearDeviceOwnerApp(context.packageName)
+                true to "Device Owner protections cleared and Device Owner released. You can now uninstall or migrate the app."
+            } catch (e: Exception) {
+                false to "Failed to release Device Owner: ${e.message}"
+            }
+        }
     }
 }

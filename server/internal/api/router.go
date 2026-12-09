@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/TheHackitect/tsl-aegis/server/internal/config"
@@ -28,16 +29,18 @@ const (
 )
 
 type Server struct {
-	cfg       *config.Config
-	store     *storage.Store
-	box       *security.SecretBox
-	tokens    *security.TokenManager
-	nonces    *security.NonceCache
-	limiter   *security.RateLimiter
-	authLimit *security.RateLimiter
-	hub       *realtime.Hub
-	startedAt time.Time
-	mux       *http.ServeMux
+	cfg            *config.Config
+	store          *storage.Store
+	box            *security.SecretBox
+	tokens         *security.TokenManager
+	nonces         *security.NonceCache
+	limiter        *security.RateLimiter
+	authLimit      *security.RateLimiter
+	hub            *realtime.Hub
+	startedAt      time.Time
+	mux            *http.ServeMux
+	alertMu        sync.Mutex
+	lowBatLastSent map[string]time.Time
 }
 
 func NewServer(cfg *config.Config, store *storage.Store) (*Server, error) {
@@ -53,9 +56,10 @@ func NewServer(cfg *config.Config, store *storage.Store) (*Server, error) {
 		nonces:    security.NewNonceCache(5 * time.Minute),
 		limiter:   security.NewRateLimiter(cfg.RateLimitRPM),
 		authLimit: security.NewRateLimiter(30),
-		hub:       realtime.NewHub(),
-		startedAt: time.Now().UTC(),
-		mux:       http.NewServeMux(),
+		hub:            realtime.NewHub(),
+		startedAt:      time.Now().UTC(),
+		mux:            http.NewServeMux(),
+		lowBatLastSent: make(map[string]time.Time),
 	}
 	s.bootstrapInitialAdmin()
 	s.registerRoutes()

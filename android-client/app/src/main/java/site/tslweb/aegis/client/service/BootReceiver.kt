@@ -11,7 +11,10 @@ class BootReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             val prefs = AegisPrefs(context)
             if (prefs.isEnrolled) {
-                ContextCompat.startForegroundService(context, Intent(context, AegisAgentService::class.java))
+                val svcIntent = Intent(context, AegisAgentService::class.java).apply {
+                    action = AegisAgentService.ACTION_BOOT_STARTED
+                }
+                ContextCompat.startForegroundService(context, svcIntent)
             }
         }
     }

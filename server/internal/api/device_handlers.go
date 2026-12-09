@@ -719,10 +719,23 @@ func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if sample.BatteryPct >= 0 && sample.BatteryPct <= 15 && !sample.Charging {
-		ev, _ := s.store.CreateSecurityEvent(dev.ID, "warning", "low_battery", "Low battery alert ("+strconv.Itoa(sample.BatteryPct)+"%)", map[string]any{"battery_pct": sample.BatteryPct})
-		if ev != nil {
-			s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+		s.alertMu.Lock()
+		lastSent := s.lowBatLastSent[dev.ID]
+		shouldAlert := lastSent.IsZero() || time.Since(lastSent) >= 30*time.Minute
+		if shouldAlert {
+			s.lowBatLastSent[dev.ID] = time.Now().UTC()
 		}
+		s.alertMu.Unlock()
+		if shouldAlert {
+			ev, _ := s.store.CreateSecurityEvent(dev.ID, "warning", "low_battery", "Low battery alert ("+strconv.Itoa(sample.BatteryPct)+"%)", map[string]any{"battery_pct": sample.BatteryPct})
+			if ev != nil {
+				s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+			}
+		}
+	} else if sample.BatteryPct > 20 || sample.Charging {
+		s.alertMu.Lock()
+		delete(s.lowBatLastSent, dev.ID)
+		s.alertMu.Unlock()
 	}
 	s.hub.BroadcastAdmins("device.telemetry", dev.ID, sample)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sample_id": sample.ID})

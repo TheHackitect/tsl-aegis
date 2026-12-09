@@ -11,14 +11,31 @@ android {
         applicationId = "site.tslweb.aegis.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("AEGIS_KEYSTORE_PATH") ?: findProperty("AEGIS_KEYSTORE_PATH")?.toString()
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("AEGIS_KEYSTORE_PASSWORD") ?: findProperty("AEGIS_KEYSTORE_PASSWORD")?.toString() ?: ""
+                keyAlias = System.getenv("AEGIS_KEY_ALIAS") ?: findProperty("AEGIS_KEY_ALIAS")?.toString() ?: "tsl-aegis-release"
+                keyPassword = System.getenv("AEGIS_KEY_PASSWORD") ?: findProperty("AEGIS_KEY_PASSWORD")?.toString() ?: ""
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            val relCfg = signingConfigs.getByName("release")
+            signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
         }
     }
 

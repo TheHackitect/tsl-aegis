@@ -94,13 +94,26 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Decode Release Signing Keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/tsl-aegis-release.jks"
+          chmod 600 "$RUNNER_TEMP/tsl-aegis-release.jks"
+          echo "AEGIS_KEYSTORE_PATH=$RUNNER_TEMP/tsl-aegis-release.jks" >> "$GITHUB_ENV"
       - name: Build Android APKs
+        env:
+          AEGIS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AEGIS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AEGIS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           (cd android-client && gradle assembleRelease --no-daemon)
           (cd android-admin && gradle assembleRelease --no-daemon)
           mkdir -p apk-out
           cp android-client/app/build/outputs/apk/release/app-release.apk apk-out/tsl-aegis-client-${{ github.ref_name }}.apk
           cp android-admin/app/build/outputs/apk/release/app-release.apk apk-out/tsl-aegis-admin-${{ github.ref_name }}.apk
+          rm -f "$RUNNER_TEMP/tsl-aegis-release.jks"
       - uses: actions/upload-artifact@v4
         with:
           name: android-apks
