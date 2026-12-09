@@ -1,0 +1,57 @@
+name: TSL Aegis CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  server-and-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Test Server (with Race Detector)
+        working-directory: server
+        run: go test -v -race ./...
+      - name: Test PC Companion Agent
+        working-directory: pc-agent
+        run: go test -v ./...
+
+  web-and-desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build Web Portal
+        working-directory: web
+        run: pnpm install && pnpm build
+      - name: Test & Build Desktop Controller + VPS Deployer
+        working-directory: desktop
+        run: pnpm install && pnpm test && pnpm build:ts
+
+  android-apps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Test & Build Android Device Client
+        working-directory: android-client
+        run: gradle testDebugUnitTest assembleRelease --no-daemon
+      - name: Build Android Mobile Admin App
+        working-directory: android-admin
+        run: gradle assembleRelease --no-daemon

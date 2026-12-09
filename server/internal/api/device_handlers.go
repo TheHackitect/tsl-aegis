@@ -1,0 +1,948 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/TheHackitect/tsl-aegis/server/internal/realtime"
+	"github.com/TheHackitect/tsl-aegis/server/internal/security"
+	"github.com/TheHackitect/tsl-aegis/server/internal/storage"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+)
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  8192,
+	WriteBufferSize: 8192,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+}
+
+// ---------------- Fleet & Groups ----------------
+
+func (s *Server) handleFleetSummary(w http.ResponseWriter, r *http.Request) {
+	devices, err := s.store.ListDevices(false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load fleet")
+		return
+	}
+	var online, rooted, deviceOwners, lostCount, lowBattery int
+	platforms := map[string]int{"android": 0, "linux": 0, "windows": 0, "macos": 0}
+	for i := range devices {
+		d := &devices[i]
+		if s.hub.IsDeviceOnline(d.ID) {
+			d.Online = true
+			online++
+		}
+		if d.RootStatus == "rooted" {
+			rooted++
+		}
+		if d.DeviceOwner {
+			deviceOwners++
+		}
+		if d.LostMode {
+			lostCount++
+		}
+		if d.LatestTelemetry != nil && d.LatestTelemetry.BatteryPct >= 0 && d.LatestTelemetry.BatteryPct <= 20 && !d.LatestTelemetry.Charging {
+			lowBattery++
+		}
+		platforms[d.Platform]++
+	}
+	events, _ := s.store.ListSecurityEvents("", 25)
+	unacked := 0
+	for _, ev := range events {
+		if !ev.Acknowledged {
+			unacked++
+		}
+	}
+	groups, _ := s.store.ListGroups()
+	fences, _ := s.store.ListGeofences()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_devices":   len(devices),
+		"online_devices":  online,
+		"offline_devices": len(devices) - online,
+		"rooted_devices":  rooted,
+		"device_owners":   deviceOwners,
+		"lost_mode_count": lostCount,
+		"low_battery":     lowBattery,
+		"unacked_alerts":  unacked,
+		"groups_count":    len(groups),
+		"geofences_count": len(fences),
+		"platforms":       platforms,
+		"recent_events":   events,
+	})
+}
+
+func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
+	groups, err := s.store.ListGroups()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list groups")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Color       string `json:"color"`
+		PolicyJSON  string `json:"policy_json"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		writeError(w, http.StatusBadRequest, "group name is required")
+		return
+	}
+	g, err := s.store.CreateGroup(req.Name, req.Description, req.Color, req.PolicyJSON)
+	if err != nil {
+		writeError(w, http.StatusConflict, "group already exists or invalid")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "group.create", "group", g.ID, clientIP(r), map[string]any{"name": g.Name})
+	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
+}
+
+func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	if err := s.store.DeleteGroup(id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete group")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "group.delete", "group", id, clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------- Enrollment Tokens ----------------
+
+func (s *Server) handleListEnrollmentTokens(w http.ResponseWriter, r *http.Request) {
+	tokens, err := s.store.ListEnrollmentTokens()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list enrollment tokens")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
+}
+
+func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	var req struct {
+		Label    string `json:"label"`
+		GroupID  string `json:"group_id"`
+		MaxUses  int    `json:"max_uses"`
+		TTLHours int    `json:"ttl_hours"`
+	}
+	_ = readJSON(r, &req)
+	if req.TTLHours <= 0 || req.TTLHours > 720 {
+		req.TTLHours = 24
+	}
+	if req.MaxUses <= 0 {
+		req.MaxUses = 1
+	}
+	code := security.GenerateEnrollmentCode()
+	et, err := s.store.CreateEnrollmentToken(code, req.Label, req.GroupID, c.Email, req.MaxUses, time.Duration(req.TTLHours)*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create enrollment token")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "enrollment.create_token", "enrollment_token", et.Token, clientIP(r), map[string]any{"max_uses": et.MaxUses, "group_id": et.GroupID})
+	writeJSON(w, http.StatusCreated, map[string]any{"token": et})
+}
+
+func (s *Server) handleRevokeEnrollmentToken(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	tok := r.PathValue("token")
+	if err := s.store.RevokeEnrollmentToken(tok); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to revoke token")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "enrollment.revoke_token", "enrollment_token", tok, clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------- Devices Admin CRUD ----------------
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	includeRevoked := r.URL.Query().Get("include_revoked") == "true"
+	devices, err := s.store.ListDevices(includeRevoked)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list devices")
+		return
+	}
+	for i := range devices {
+		devices[i].Online = s.hub.IsDeviceOnline(devices[i].ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
+}
+
+func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	d, err := s.store.GetDevice(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	d.Online = s.hub.IsDeviceOnline(d.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"device": d})
+}
+
+func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	existing, err := s.store.GetDevice(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	var req struct {
+		Name       string   `json:"name"`
+		GroupID    *string  `json:"group_id"`
+		Labels     []string `json:"labels"`
+		PolicyJSON string   `json:"policy_json"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	name := existing.Name
+	if strings.TrimSpace(req.Name) != "" {
+		name = strings.TrimSpace(req.Name)
+	}
+	groupID := existing.GroupID
+	if req.GroupID != nil {
+		groupID = *req.GroupID
+	}
+	labels := existing.Labels
+	if req.Labels != nil {
+		labels = req.Labels
+	}
+	if err := s.store.UpdateDeviceMeta(id, name, groupID, labels, req.PolicyJSON); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update device")
+		return
+	}
+	if req.PolicyJSON != "" {
+		s.hub.SendToDevice(id, "policy.update", "", json.RawMessage(req.PolicyJSON))
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.update", "device", id, clientIP(r), map[string]any{"name": name, "group_id": groupID})
+	updated, _ := s.store.GetDevice(id)
+	if updated != nil {
+		updated.Online = s.hub.IsDeviceOnline(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": updated})
+}
+
+func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	if err := s.store.RevokeDevice(id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to revoke device")
+		return
+	}
+	s.hub.KickDevice(id)
+	_, _ = s.store.CreateSecurityEvent(id, "warning", "device_revoked", "Device credentials revoked by administrator", map[string]any{"actor": c.Email})
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.revoke", "device", id, clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	s.hub.KickDevice(id)
+	if err := s.store.DeleteDevice(id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete device")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.delete", "device", id, clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleLostMode(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	var req struct {
+		Enabled bool   `json:"enabled"`
+		Message string `json:"message"`
+		Alarm   bool   `json:"alarm"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.store.SetDeviceLostMode(id, req.Enabled, req.Message); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update lost mode")
+		return
+	}
+	payloadBytes, _ := json.Marshal(req)
+	cmd := &storage.Command{
+		DeviceID:    id,
+		IssuedBy:    c.UserID,
+		ActorEmail:  c.Email,
+		Type:        "lost_mode",
+		PayloadJSON: string(payloadBytes),
+		Status:      "queued",
+	}
+	_ = s.store.CreateCommand(cmd)
+	s.hub.SendToDevice(id, "command.dispatch", "", cmd)
+
+	sev := "warning"
+	title := "Lost mode disabled"
+	if req.Enabled {
+		sev = "critical"
+		title = "Lost mode activated"
+	}
+	ev, _ := s.store.CreateSecurityEvent(id, sev, "lost_mode", title, map[string]any{"actor": c.Email, "message": req.Message})
+	if ev != nil {
+		s.hub.BroadcastAdmins("security.event", id, ev)
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.lost_mode", "device", id, clientIP(r), req)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": cmd})
+}
+
+func (s *Server) handleRemoteLock(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	cmd := &storage.Command{
+		DeviceID:    id,
+		IssuedBy:    c.UserID,
+		ActorEmail:  c.Email,
+		Type:        "lock_device",
+		PayloadJSON: "{}",
+		Status:      "queued",
+	}
+	if err := s.store.CreateCommand(cmd); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to queue lock command")
+		return
+	}
+	delivered := s.hub.SendToDevice(id, "command.dispatch", "", cmd)
+	_, _ = s.store.CreateSecurityEvent(id, "warning", "remote_lock", "Remote lock initiated by administrator", map[string]any{"actor": c.Email})
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.lock", "device", id, clientIP(r), map[string]any{"delivered": delivered})
+	writeJSON(w, http.StatusOK, map[string]any{"command": cmd, "delivered": delivered})
+}
+
+func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	var req struct {
+		DeviceIDs []string `json:"device_ids"`
+		Action    string   `json:"action"` // ping | sync_telemetry | assign_group
+		GroupID   string   `json:"group_id"`
+	}
+	if err := readJSON(r, &req); err != nil || len(req.DeviceIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "device_ids and action are required")
+		return
+	}
+	allowed := map[string]bool{"ping": true, "sync_telemetry": true, "assign_group": true}
+	if !allowed[req.Action] {
+		writeError(w, http.StatusBadRequest, "only non-destructive bulk actions (ping, sync_telemetry, assign_group) are permitted")
+		return
+	}
+	count := 0
+	for _, devID := range req.DeviceIDs {
+		d, err := s.store.GetDevice(devID)
+		if err != nil || d.Revoked {
+			continue
+		}
+		if req.Action == "assign_group" {
+			_ = s.store.UpdateDeviceMeta(d.ID, d.Name, req.GroupID, d.Labels, "")
+		} else {
+			cmd := &storage.Command{DeviceID: d.ID, IssuedBy: c.UserID, ActorEmail: c.Email, Type: req.Action, PayloadJSON: "{}"}
+			_ = s.store.CreateCommand(cmd)
+			s.hub.SendToDevice(d.ID, "command.dispatch", "", cmd)
+		}
+		count++
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.bulk_"+req.Action, "fleet", strconv.Itoa(count), clientIP(r), req)
+	writeJSON(w, http.StatusOK, map[string]any{"processed": count})
+}
+
+// ---------------- Telemetry, Location & Geofences ----------------
+
+func (s *Server) handleGetTelemetry(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	samples, err := s.store.GetTelemetryHistory(id, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load telemetry")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"telemetry": samples})
+}
+
+func (s *Server) handleGetLocations(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	pts, err := s.store.GetLocationHistory(id, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load locations")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"locations": pts})
+}
+
+func (s *Server) handleListGeofences(w http.ResponseWriter, r *http.Request) {
+	fences, err := s.store.ListGeofences()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list geofences")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"geofences": fences})
+}
+
+func (s *Server) handleCreateGeofence(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	var g storage.Geofence
+	if err := readJSON(r, &g); err != nil || strings.TrimSpace(g.Name) == "" || g.RadiusM <= 0 {
+		writeError(w, http.StatusBadRequest, "name, lat, lng, and positive radius_m are required")
+		return
+	}
+	if err := s.store.CreateGeofence(&g); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create geofence")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "geofence.create", "geofence", g.ID, clientIP(r), g)
+	writeJSON(w, http.StatusCreated, map[string]any{"geofence": g})
+}
+
+func (s *Server) handleDeleteGeofence(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	if err := s.store.DeleteGeofence(id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete geofence")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "geofence.delete", "geofence", id, clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------- Commands & Remote Sessions ----------------
+
+func (s *Server) handleListCommands(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cmds, err := s.store.ListCommands(id, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load commands")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
+}
+
+func (s *Server) handleCreateCommand(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	d, err := s.store.GetDevice(id)
+	if err != nil || d.Revoked {
+		writeError(w, http.StatusNotFound, "device not found or revoked")
+		return
+	}
+	var req struct {
+		Type         string         `json:"type"`
+		Payload      map[string]any `json:"payload"`
+		RequiresRoot bool           `json:"requires_root"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Type) == "" {
+		writeError(w, http.StatusBadRequest, "command type is required")
+		return
+	}
+	if req.RequiresRoot && roleRank[c.Role] < roleRank["admin"] {
+		writeError(w, http.StatusForbidden, "root-level commands require admin or super_admin role")
+		return
+	}
+	payloadBytes, _ := json.Marshal(req.Payload)
+	if len(payloadBytes) == 0 || string(payloadBytes) == "null" {
+		payloadBytes = []byte("{}")
+	}
+	cmd := &storage.Command{
+		DeviceID:     id,
+		IssuedBy:     c.UserID,
+		ActorEmail:   c.Email,
+		Type:         req.Type,
+		PayloadJSON:  string(payloadBytes),
+		RequiresRoot: req.RequiresRoot,
+		Status:       "queued",
+	}
+	if err := s.store.CreateCommand(cmd); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create command")
+		return
+	}
+	delivered := s.hub.SendToDevice(id, "command.dispatch", "", cmd)
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "command.issue", "device", id, clientIP(r), map[string]any{
+		"command_id":    cmd.ID,
+		"type":          cmd.Type,
+		"requires_root": cmd.RequiresRoot,
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{"command": cmd, "delivered": delivered})
+}
+
+func (s *Server) handleListRemoteSessions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sessions, err := s.store.ListRemoteSessions(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list sessions")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Server) handleCreateRemoteSession(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	if _, err := s.store.GetDevice(id); err != nil {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	var req struct {
+		SessionType string         `json:"session_type"` // screen | camera | audio | pc | shell
+		Config      map[string]any `json:"config"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	validTypes := map[string]bool{"screen": true, "camera": true, "audio": true, "pc": true, "shell": true}
+	if !validTypes[req.SessionType] {
+		writeError(w, http.StatusBadRequest, "session_type must be screen, camera, audio, pc, or shell")
+		return
+	}
+	cfgBytes, _ := json.Marshal(req.Config)
+	if len(cfgBytes) == 0 || string(cfgBytes) == "null" {
+		cfgBytes = []byte("{}")
+	}
+	rs := &storage.RemoteSession{
+		DeviceID:        id,
+		SessionType:     req.SessionType,
+		InitiatedBy:     c.Email,
+		Status:          "pending_consent",
+		ConsentRequired: true,
+		ConfigJSON:      string(cfgBytes),
+	}
+	if err := s.store.CreateRemoteSession(rs); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create remote session")
+		return
+	}
+	delivered := s.hub.SendToDevice(id, "session.request", rs.ID, rs)
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "session.request", "device", id, clientIP(r), map[string]any{
+		"session_id":   rs.ID,
+		"session_type": rs.SessionType,
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{"session": rs, "delivered": delivered})
+}
+
+func (s *Server) handleEndRemoteSession(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	sessionID := r.PathValue("id")
+	var req struct {
+		DeviceID string `json:"device_id"`
+	}
+	_ = readJSON(r, &req)
+	_ = s.store.UpdateRemoteSessionStatus(sessionID, "ended")
+	if req.DeviceID != "" {
+		s.hub.SendToDevice(req.DeviceID, "session.end", sessionID, map[string]any{"ended_by": c.Email})
+	}
+	s.hub.BroadcastAdminsSession("session.ended", req.DeviceID, sessionID, map[string]any{"ended_by": c.Email})
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "session.end", "remote_session", sessionID, clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------- Security Events ----------------
+
+func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	devID := r.URL.Query().Get("device_id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, err := s.store.ListSecurityEvents(devID, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load security events")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) handleAckEvent(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid event id")
+		return
+	}
+	if err := s.store.AckSecurityEvent(id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to acknowledge event")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "event.ack", "security_event", strconv.FormatInt(id, 10), clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------- Device Agent Endpoints ----------------
+
+func (s *Server) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EnrollmentToken string `json:"enrollment_token"`
+		Name            string `json:"name"`
+		Platform        string `json:"platform"`
+		Manufacturer    string `json:"manufacturer"`
+		Model           string `json:"model"`
+		OSVersion       string `json:"os_version"`
+		SecurityPatch   string `json:"security_patch"`
+		Arch            string `json:"arch"`
+		RootStatus      string `json:"root_status"`
+		DeviceOwner     bool   `json:"device_owner"`
+		AppVersion      string `json:"app_version"`
+		IdentityHash    string `json:"identity_hash"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.EnrollmentToken) == "" {
+		writeError(w, http.StatusBadRequest, "enrollment_token is required")
+		return
+	}
+	et, err := s.store.ConsumeEnrollmentToken(req.EnrollmentToken)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if req.Platform == "" {
+		req.Platform = "android"
+	}
+	if req.Name == "" {
+		req.Name = strings.TrimSpace(req.Manufacturer + " " + req.Model)
+		if req.Name == "" {
+			req.Name = "Managed Device"
+		}
+	}
+	if req.RootStatus == "" {
+		req.RootStatus = "unrooted"
+	}
+
+	rawSecret := security.RandomHex(32)
+	encSecret, err := s.box.Encrypt(rawSecret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "encryption error")
+		return
+	}
+	dev := &storage.Device{
+		ID:            uuid.NewString(),
+		Name:          req.Name,
+		Platform:      req.Platform,
+		GroupID:       et.GroupID,
+		Labels:        []string{req.Platform},
+		Manufacturer:  req.Manufacturer,
+		Model:         req.Model,
+		OSVersion:     req.OSVersion,
+		SecurityPatch: req.SecurityPatch,
+		Arch:          req.Arch,
+		RootStatus:    req.RootStatus,
+		DeviceOwner:   req.DeviceOwner,
+		AppVersion:    req.AppVersion,
+		SecretEnc:     encSecret,
+		IdentityHash:  req.IdentityHash,
+		LastIP:        clientIP(r),
+	}
+	if err := s.store.CreateDevice(dev); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to enroll device")
+		return
+	}
+	ev, _ := s.store.CreateSecurityEvent(dev.ID, "info", "device_enrolled", "Device enrolled: "+dev.Name, map[string]any{
+		"platform":     dev.Platform,
+		"root_status":  dev.RootStatus,
+		"device_owner": dev.DeviceOwner,
+		"token_label":  et.Label,
+	})
+	if ev != nil {
+		s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+	}
+	s.hub.BroadcastAdmins("device.enrolled", dev.ID, dev)
+	_ = s.store.AppendAudit("device:"+dev.ID, et.CreatedBy, "device", "device.enroll", "device", dev.ID, clientIP(r), map[string]any{"name": dev.Name, "platform": dev.Platform})
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"device_id":     dev.ID,
+		"device_secret": rawSecret,
+		"policy_json":   dev.PolicyJSON,
+		"server_url":    s.cfg.PublicURL,
+	})
+}
+
+func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	var req struct {
+		BatteryPct     int      `json:"battery_pct"`
+		Charging       bool     `json:"charging"`
+		BatteryTemp    float64  `json:"battery_temp"`
+		BatteryHealth  string   `json:"battery_health"`
+		RAMUsedMB      int64    `json:"ram_used_mb"`
+		RAMTotalMB     int64    `json:"ram_total_mb"`
+		StorageUsedMB  int64    `json:"storage_used_mb"`
+		StorageTotalMB int64    `json:"storage_total_mb"`
+		CPUPct         float64  `json:"cpu_pct"`
+		WifiSSID       string   `json:"wifi_ssid"`
+		NetworkType    string   `json:"network_type"`
+		SignalDBM      int      `json:"signal_dbm"`
+		RunningApps    []string `json:"running_apps"`
+		ExtraJSON      string   `json:"extra_json"`
+		OSVersion      string   `json:"os_version"`
+		SecurityPatch  string   `json:"security_patch"`
+		RootStatus     string   `json:"root_status"`
+		DeviceOwner    bool     `json:"device_owner"`
+		AppVersion     string   `json:"app_version"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid telemetry JSON")
+		return
+	}
+	if req.RootStatus != "" && dev.RootStatus != "" && req.RootStatus != dev.RootStatus {
+		ev, _ := s.store.CreateSecurityEvent(dev.ID, "critical", "root_status_changed",
+			"Root privilege status changed: "+dev.RootStatus+" -> "+req.RootStatus,
+			map[string]any{"previous": dev.RootStatus, "current": req.RootStatus})
+		if ev != nil {
+			s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+		}
+	}
+	_ = s.store.TouchDevice(dev.ID, clientIP(r), req.OSVersion, req.SecurityPatch, req.RootStatus, req.AppVersion, req.DeviceOwner)
+	sample := &storage.TelemetrySample{
+		DeviceID:       dev.ID,
+		BatteryPct:     req.BatteryPct,
+		Charging:       req.Charging,
+		BatteryTemp:    req.BatteryTemp,
+		BatteryHealth:  req.BatteryHealth,
+		RAMUsedMB:      req.RAMUsedMB,
+		RAMTotalMB:     req.RAMTotalMB,
+		StorageUsedMB:  req.StorageUsedMB,
+		StorageTotalMB: req.StorageTotalMB,
+		CPUPct:         req.CPUPct,
+		WifiSSID:       req.WifiSSID,
+		NetworkType:    req.NetworkType,
+		SignalDBM:      req.SignalDBM,
+		RunningApps:    req.RunningApps,
+		ExtraJSON:      req.ExtraJSON,
+		RecordedAt:     time.Now().UTC(),
+	}
+	if err := s.store.InsertTelemetry(sample); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to store telemetry")
+		return
+	}
+	if sample.BatteryPct >= 0 && sample.BatteryPct <= 15 && !sample.Charging {
+		ev, _ := s.store.CreateSecurityEvent(dev.ID, "warning", "low_battery", "Low battery alert ("+strconv.Itoa(sample.BatteryPct)+"%)", map[string]any{"battery_pct": sample.BatteryPct})
+		if ev != nil {
+			s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+		}
+	}
+	s.hub.BroadcastAdmins("device.telemetry", dev.ID, sample)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sample_id": sample.ID})
+}
+
+func (s *Server) handleDeviceLocation(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	var loc storage.LocationPoint
+	if err := readJSON(r, &loc); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid location JSON")
+		return
+	}
+	loc.DeviceID = dev.ID
+	if loc.RecordedAt.IsZero() {
+		loc.RecordedAt = time.Now().UTC()
+	}
+	events, err := s.store.InsertLocation(&loc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to record location")
+		return
+	}
+	_ = s.store.TouchDevice(dev.ID, clientIP(r), "", "", "", "", dev.DeviceOwner)
+	s.hub.BroadcastAdmins("device.location", dev.ID, loc)
+	for _, ev := range events {
+		s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "location_id": loc.ID, "geofence_events": len(events)})
+}
+
+func (s *Server) handleDeviceEvent(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	var req struct {
+		Severity  string         `json:"severity"`
+		EventType string         `json:"event_type"`
+		Title     string         `json:"title"`
+		Details   map[string]any `json:"details"`
+	}
+	if err := readJSON(r, &req); err != nil || req.EventType == "" || req.Title == "" {
+		writeError(w, http.StatusBadRequest, "event_type and title required")
+		return
+	}
+	if req.Severity == "" {
+		req.Severity = "warning"
+	}
+	ev, err := s.store.CreateSecurityEvent(dev.ID, req.Severity, req.EventType, req.Title, req.Details)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to record event")
+		return
+	}
+	s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+	writeJSON(w, http.StatusCreated, map[string]any{"event": ev})
+}
+
+func (s *Server) handleDevicePendingCommands(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	cmds, err := s.store.ListPendingCommands(dev.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to fetch commands")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
+}
+
+func (s *Server) handleDeviceCommandResult(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	cmdID := r.PathValue("id")
+	var req struct {
+		Status   string `json:"status"`
+		Stdout   string `json:"stdout"`
+		Stderr   string `json:"stderr"`
+		ExitCode int    `json:"exit_code"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.Status == "" {
+		req.Status = "completed"
+	}
+	if err := s.store.UpdateCommandResult(cmdID, req.Status, req.Stdout, req.Stderr, req.ExitCode); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update command")
+		return
+	}
+	s.hub.BroadcastAdmins("command.result", dev.ID, map[string]any{
+		"command_id": cmdID,
+		"status":     req.Status,
+		"stdout":     req.Stdout,
+		"stderr":     req.Stderr,
+		"exit_code":  req.ExitCode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDevicePolicy(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"policy_json":  dev.PolicyJSON,
+		"lost_mode":    dev.LostMode,
+		"lost_message": dev.LostMessage,
+	})
+}
+
+// ---------------- WebSocket Endpoints ----------------
+
+func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		auth := r.Header.Get("Authorization")
+		token = strings.TrimPrefix(auth, "Bearer ")
+	}
+	claims, err := s.tokens.ParseAccessToken(token)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid ws token")
+		return
+	}
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	client := realtime.NewClient(conn, claims.UserID, true)
+	s.hub.RegisterAdmin(client)
+	go client.WritePump()
+	defer s.hub.UnregisterAdmin(client)
+
+	conn.SetReadLimit(2 * 1024 * 1024)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return nil
+	})
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env realtime.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			continue
+		}
+		// Forward authorized WebRTC/input/shell signals from admin to target device
+		if env.DeviceID != "" {
+			switch env.Type {
+			case "webrtc.offer", "webrtc.answer", "webrtc.ice", "remote.input", "shell.stdin", "session.end":
+				s.hub.SendToDevice(env.DeviceID, env.Type, env.SessionID, env.Payload)
+			}
+		}
+	}
+}
+
+func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
+	devID := r.URL.Query().Get("device_id")
+	ts := r.URL.Query().Get("ts")
+	nonce := r.URL.Query().Get("nonce")
+	sig := r.URL.Query().Get("sig")
+	if devID == "" {
+		devID = r.Header.Get("X-Device-ID")
+		ts = r.Header.Get("X-Device-Timestamp")
+		nonce = r.Header.Get("X-Device-Nonce")
+		sig = r.Header.Get("X-Device-Signature")
+	}
+	dev, err := s.store.GetDevice(devID)
+	if err != nil || dev.Revoked {
+		writeError(w, http.StatusUnauthorized, "device not found or revoked")
+		return
+	}
+	secret, err := s.box.Decrypt(dev.SecretEnc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "credential error")
+		return
+	}
+	if err := s.nonces.VerifyDeviceRequest(secret, devID, "GET", "/ws/device", ts, nonce, sig, nil); err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	client := realtime.NewClient(conn, dev.ID, false)
+	s.hub.RegisterDevice(dev.ID, client)
+	_ = s.store.TouchDevice(dev.ID, clientIP(r), "", "", "", "", dev.DeviceOwner)
+	go client.WritePump()
+	defer s.hub.UnregisterDevice(dev.ID, client)
+
+	// Push any pending queued commands immediately on reconnect
+	if pending, err := s.store.ListPendingCommands(dev.ID); err == nil {
+		for _, cmd := range pending {
+			s.hub.SendToDevice(dev.ID, "command.dispatch", "", cmd)
+		}
+	}
+
+	conn.SetReadLimit(4 * 1024 * 1024)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return nil
+	})
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var env realtime.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			continue
+		}
+		switch env.Type {
+		case "session.accepted":
+			_ = s.store.UpdateRemoteSessionStatus(env.SessionID, "active")
+			s.hub.BroadcastAdminsSession("session.accepted", dev.ID, env.SessionID, env.Payload)
+		case "session.denied":
+			_ = s.store.UpdateRemoteSessionStatus(env.SessionID, "denied")
+			s.hub.BroadcastAdminsSession("session.denied", dev.ID, env.SessionID, env.Payload)
+		case "session.ended":
+			_ = s.store.UpdateRemoteSessionStatus(env.SessionID, "ended")
+			s.hub.BroadcastAdminsSession("session.ended", dev.ID, env.SessionID, env.Payload)
+		case "media.frame", "media.audio", "webrtc.offer", "webrtc.answer", "webrtc.ice", "shell.stdout":
+			s.hub.BroadcastAdminsSession(env.Type, dev.ID, env.SessionID, env.Payload)
+		case "heartbeat":
+			_ = s.store.TouchDevice(dev.ID, clientIP(r), "", "", "", "", dev.DeviceOwner)
+		}
+	}
+}

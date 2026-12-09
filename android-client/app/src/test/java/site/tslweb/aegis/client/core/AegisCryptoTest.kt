@@ -1,0 +1,27 @@
+package site.tslweb.aegis.client.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Test
+
+class AegisCryptoTest {
+    @Test
+    fun hmacSignatureMatchesGoServerCanonicalFormat() {
+        val sig1 = AegisCrypto.computeSignature(
+            "secret123", "post", "/api/v1/device/telemetry", "1700000000", "abc",
+            """{"ok":true}""".toByteArray(Charsets.UTF_8)
+        )
+        val sig2 = AegisCrypto.computeSignature(
+            "secret123", "POST", "/api/v1/device/telemetry", "1700000000", "abc",
+            """{"ok":true}""".toByteArray(Charsets.UTF_8)
+        )
+        assertEquals(64, sig1.length)
+        assertEquals(sig1, sig2)
+
+        val sigWrong = AegisCrypto.computeSignature(
+            "wrong", "POST", "/api/v1/device/telemetry", "1700000000", "abc",
+            """{"ok":true}""".toByteArray(Charsets.UTF_8)
+        )
+        assertNotEquals(sig1, sigWrong)
+    }
+}

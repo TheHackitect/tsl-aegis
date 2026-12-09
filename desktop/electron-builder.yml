@@ -1,0 +1,29 @@
+appId: site.tslweb.aegis.desktop
+productName: TSL Aegis Desktop
+copyright: Copyright © 2026 Thehackitect Solutions Limited (https://tslweb.site)
+npmRebuild: false
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: ../web/dist
+    to: web-dist
+  - from: resources/server-bin
+    to: server-bin
+linux:
+  executableName: tsl-aegis-desktop
+  artifactName: tsl-aegis-desktop-${version}-${arch}.${ext}
+  target:
+    - AppImage
+    - deb
+  category: Utility
+  maintainer: Thehackitect Solutions Limited <dev@tslweb.site>
+win:
+  target:
+    - nsis
+mac:
+  target:
+    - dmg
+  category: public.app-category.utilities
