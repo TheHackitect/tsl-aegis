@@ -95,13 +95,14 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Decode Release Signing Keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/tsl-aegis-release.jks"
-          chmod 600 "$RUNNER_TEMP/tsl-aegis-release.jks"
-          echo "AEGIS_KEYSTORE_PATH=$RUNNER_TEMP/tsl-aegis-release.jks" >> "$GITHUB_ENV"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/tsl-aegis-release.jks"
+            chmod 600 "$RUNNER_TEMP/tsl-aegis-release.jks"
+            echo "AEGIS_KEYSTORE_PATH=$RUNNER_TEMP/tsl-aegis-release.jks" >> "$GITHUB_ENV"
+          fi
       - name: Build Android APKs
         env:
           AEGIS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
