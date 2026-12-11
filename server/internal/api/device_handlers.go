@@ -20,6 +20,16 @@ var wsUpgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
+func (s *Server) isDeviceOnline(d *storage.Device) bool {
+	if s.hub.IsDeviceOnline(d.ID) {
+		return true
+	}
+	if d.LastSeenAt != nil && time.Since(*d.LastSeenAt) <= 90*time.Second {
+		return true
+	}
+	return false
+}
+
 // ---------------- Fleet & Groups ----------------
 
 func (s *Server) handleFleetSummary(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +42,7 @@ func (s *Server) handleFleetSummary(w http.ResponseWriter, r *http.Request) {
 	platforms := map[string]int{"android": 0, "linux": 0, "windows": 0, "macos": 0}
 	for i := range devices {
 		d := &devices[i]
-		if s.hub.IsDeviceOnline(d.ID) {
+		if s.isDeviceOnline(d) {
 			d.Online = true
 			online++
 		}
@@ -173,7 +183,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range devices {
-		devices[i].Online = s.hub.IsDeviceOnline(devices[i].ID)
+		devices[i].Online = s.isDeviceOnline(&devices[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"devices": devices})
 }
@@ -185,7 +195,7 @@ func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "device not found")
 		return
 	}
-	d.Online = s.hub.IsDeviceOnline(d.ID)
+	d.Online = s.isDeviceOnline(d)
 	writeJSON(w, http.StatusOK, map[string]any{"device": d})
 }
 
@@ -660,33 +670,29 @@ func (s *Server) handleDeviceEnroll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
-	dev := getDevice(r)
-	var req struct {
-		BatteryPct     int      `json:"battery_pct"`
-		Charging       bool     `json:"charging"`
-		BatteryTemp    float64  `json:"battery_temp"`
-		BatteryHealth  string   `json:"battery_health"`
-		RAMUsedMB      int64    `json:"ram_used_mb"`
-		RAMTotalMB     int64    `json:"ram_total_mb"`
-		StorageUsedMB  int64    `json:"storage_used_mb"`
-		StorageTotalMB int64    `json:"storage_total_mb"`
-		CPUPct         float64  `json:"cpu_pct"`
-		WifiSSID       string   `json:"wifi_ssid"`
-		NetworkType    string   `json:"network_type"`
-		SignalDBM      int      `json:"signal_dbm"`
-		RunningApps    []string `json:"running_apps"`
-		ExtraJSON      string   `json:"extra_json"`
-		OSVersion      string   `json:"os_version"`
-		SecurityPatch  string   `json:"security_patch"`
-		RootStatus     string   `json:"root_status"`
-		DeviceOwner    bool     `json:"device_owner"`
-		AppVersion     string   `json:"app_version"`
-	}
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid telemetry JSON")
-		return
-	}
+type telemetryPayload struct {
+	BatteryPct     int      `json:"battery_pct"`
+	Charging       bool     `json:"charging"`
+	BatteryTemp    float64  `json:"battery_temp"`
+	BatteryHealth  string   `json:"battery_health"`
+	RAMUsedMB      int64    `json:"ram_used_mb"`
+	RAMTotalMB     int64    `json:"ram_total_mb"`
+	StorageUsedMB  int64    `json:"storage_used_mb"`
+	StorageTotalMB int64    `json:"storage_total_mb"`
+	CPUPct         float64  `json:"cpu_pct"`
+	WifiSSID       string   `json:"wifi_ssid"`
+	NetworkType    string   `json:"network_type"`
+	SignalDBM      int      `json:"signal_dbm"`
+	RunningApps    []string `json:"running_apps"`
+	ExtraJSON      string   `json:"extra_json"`
+	OSVersion      string   `json:"os_version"`
+	SecurityPatch  string   `json:"security_patch"`
+	RootStatus     string   `json:"root_status"`
+	DeviceOwner    bool     `json:"device_owner"`
+	AppVersion     string   `json:"app_version"`
+}
+
+func (s *Server) ingestTelemetry(dev *storage.Device, ip string, req telemetryPayload) (*storage.TelemetrySample, error) {
 	if req.RootStatus != "" && dev.RootStatus != "" && req.RootStatus != dev.RootStatus {
 		ev, _ := s.store.CreateSecurityEvent(dev.ID, "critical", "root_status_changed",
 			"Root privilege status changed: "+dev.RootStatus+" -> "+req.RootStatus,
@@ -694,8 +700,9 @@ func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
 		if ev != nil {
 			s.hub.BroadcastAdmins("security.event", dev.ID, ev)
 		}
+		dev.RootStatus = req.RootStatus
 	}
-	_ = s.store.TouchDevice(dev.ID, clientIP(r), req.OSVersion, req.SecurityPatch, req.RootStatus, req.AppVersion, req.DeviceOwner)
+	_ = s.store.TouchDevice(dev.ID, ip, req.OSVersion, req.SecurityPatch, req.RootStatus, req.AppVersion, req.DeviceOwner)
 	sample := &storage.TelemetrySample{
 		DeviceID:       dev.ID,
 		BatteryPct:     req.BatteryPct,
@@ -715,8 +722,7 @@ func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
 		RecordedAt:     time.Now().UTC(),
 	}
 	if err := s.store.InsertTelemetry(sample); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to store telemetry")
-		return
+		return nil, err
 	}
 	if sample.BatteryPct >= 0 && sample.BatteryPct <= 15 && !sample.Charging {
 		s.alertMu.Lock()
@@ -738,6 +744,38 @@ func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
 		s.alertMu.Unlock()
 	}
 	s.hub.BroadcastAdmins("device.telemetry", dev.ID, sample)
+	return sample, nil
+}
+
+func (s *Server) ingestLocation(dev *storage.Device, ip string, loc *storage.LocationPoint) ([]storage.SecurityEvent, error) {
+	loc.DeviceID = dev.ID
+	if loc.RecordedAt.IsZero() {
+		loc.RecordedAt = time.Now().UTC()
+	}
+	events, err := s.store.InsertLocation(loc)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.store.TouchDevice(dev.ID, ip, "", "", "", "", dev.DeviceOwner)
+	s.hub.BroadcastAdmins("device.location", dev.ID, *loc)
+	for _, ev := range events {
+		s.hub.BroadcastAdmins("security.event", dev.ID, ev)
+	}
+	return events, nil
+}
+
+func (s *Server) handleDeviceTelemetry(w http.ResponseWriter, r *http.Request) {
+	dev := getDevice(r)
+	var req telemetryPayload
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid telemetry JSON")
+		return
+	}
+	sample, err := s.ingestTelemetry(dev, clientIP(r), req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to store telemetry")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sample_id": sample.ID})
 }
 
@@ -748,19 +786,10 @@ func (s *Server) handleDeviceLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid location JSON")
 		return
 	}
-	loc.DeviceID = dev.ID
-	if loc.RecordedAt.IsZero() {
-		loc.RecordedAt = time.Now().UTC()
-	}
-	events, err := s.store.InsertLocation(&loc)
+	events, err := s.ingestLocation(dev, clientIP(r), &loc)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record location")
 		return
-	}
-	_ = s.store.TouchDevice(dev.ID, clientIP(r), "", "", "", "", dev.DeviceOwner)
-	s.hub.BroadcastAdmins("device.location", dev.ID, loc)
-	for _, ev := range events {
-		s.hub.BroadcastAdmins("security.event", dev.ID, ev)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "location_id": loc.ID, "geofence_events": len(events)})
 }
@@ -860,25 +889,33 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 	go client.WritePump()
 	defer s.hub.UnregisterAdmin(client)
 
-	conn.SetReadLimit(2 * 1024 * 1024)
-	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetReadLimit(4 * 1024 * 1024)
+	_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 	conn.SetPongHandler(func(string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		return nil
+	})
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
 	})
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		var env realtime.Envelope
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		// Forward authorized WebRTC/input/shell signals from admin to target device
+		if env.Type == "heartbeat" {
+			continue
+		}
+		// Forward authorized WebRTC/input/camera/shell signals from admin to target device
 		if env.DeviceID != "" {
 			switch env.Type {
-			case "webrtc.offer", "webrtc.answer", "webrtc.ice", "remote.input", "shell.stdin", "session.end":
+			case "webrtc.offer", "webrtc.answer", "webrtc.ice", "remote.input", "session.control", "shell.stdin", "session.end":
 				s.hub.SendToDevice(env.DeviceID, env.Type, env.SessionID, env.Payload)
 			}
 		}
@@ -927,17 +964,23 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	conn.SetReadLimit(4 * 1024 * 1024)
-	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetReadLimit(8 * 1024 * 1024)
+	_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 	conn.SetPongHandler(func(string) error {
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		return nil
 	})
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
+	})
+	ip := clientIP(r)
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		var env realtime.Envelope
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
@@ -954,8 +997,18 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 			s.hub.BroadcastAdminsSession("session.ended", dev.ID, env.SessionID, env.Payload)
 		case "media.frame", "media.audio", "webrtc.offer", "webrtc.answer", "webrtc.ice", "shell.stdout":
 			s.hub.BroadcastAdminsSession(env.Type, dev.ID, env.SessionID, env.Payload)
+		case "telemetry.push":
+			var tp telemetryPayload
+			if err := json.Unmarshal(env.Payload, &tp); err == nil {
+				_, _ = s.ingestTelemetry(dev, ip, tp)
+			}
+		case "location.push":
+			var lp storage.LocationPoint
+			if err := json.Unmarshal(env.Payload, &lp); err == nil {
+				_, _ = s.ingestLocation(dev, ip, &lp)
+			}
 		case "heartbeat":
-			_ = s.store.TouchDevice(dev.ID, clientIP(r), "", "", "", "", dev.DeviceOwner)
+			_ = s.store.TouchDevice(dev.ID, ip, "", "", "", "", dev.DeviceOwner)
 		}
 	}
 }

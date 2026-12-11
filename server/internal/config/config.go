@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const AppVersion = "1.1.0"
+const AppVersion = "1.2.0"
 
 // Config holds runtime server configuration loaded from environment variables.
 type Config struct {
@@ -57,7 +57,7 @@ func Load() (*Config, error) {
 		EncKeyHex:           encKey,
 		AccessTokenTTLMin:   getEnvInt("AEGIS_ACCESS_TOKEN_TTL_MIN", 15),
 		RefreshTokenTTLDays: getEnvInt("AEGIS_REFRESH_TOKEN_TTL_DAYS", 7),
-		RateLimitRPM:        getEnvInt("AEGIS_RATE_LIMIT_RPM", 120),
+		RateLimitRPM:        getEnvInt("AEGIS_RATE_LIMIT_RPM", 600),
 		BootstrapAdminEmail: getEnv("AEGIS_BOOTSTRAP_ADMIN_EMAIL", ""),
 		BootstrapAdminPass:  getEnv("AEGIS_BOOTSTRAP_ADMIN_PASSWORD", ""),
 		BootstrapAdminName:  getEnv("AEGIS_BOOTSTRAP_ADMIN_NAME", "TSL Administrator"),

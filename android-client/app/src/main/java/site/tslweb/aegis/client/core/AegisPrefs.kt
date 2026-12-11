@@ -36,7 +36,6 @@ class AegisPrefs(context: Context) {
             if (raw.startsWith(ENC_PREFIX)) {
                 return decryptSecret(raw.removePrefix(ENC_PREFIX)) ?: ""
             }
-            // Seamless one-time migration from legacy plaintext secret to Keystore-encrypted storage
             encryptSecret(raw)?.let { enc ->
                 prefs.edit().putString("device_secret", ENC_PREFIX + enc).apply()
             }
@@ -63,6 +62,14 @@ class AegisPrefs(context: Context) {
         get() = prefs.getBoolean("root_shell_authorized", false)
         set(v) = prefs.edit().putBoolean("root_shell_authorized", v).apply()
 
+    /**
+     * Explicit on-device owner opt-in for unattended lost-device access (live screen, camera, audio,
+     * GPS activation, and system control) on rooted / Device Owner devices.
+     */
+    var unattendedOwnerAccess: Boolean
+        get() = prefs.getBoolean("unattended_owner_access", false)
+        set(v) = prefs.edit().putBoolean("unattended_owner_access", v).apply()
+
     var lostMode: Boolean
         get() = prefs.getBoolean("lost_mode", false)
         set(v) = prefs.edit().putBoolean("lost_mode", v).apply()
@@ -71,13 +78,14 @@ class AegisPrefs(context: Context) {
         get() = prefs.getString("lost_message", "") ?: ""
         set(v) = prefs.edit().putString("lost_message", v).apply()
 
+    // Unrestricted interval from 1 second (real-time live tracking) up to 3600 seconds
     var telemetryIntervalSec: Int
-        get() = prefs.getInt("telemetry_interval_sec", 30).coerceIn(15, 3600)
-        set(v) = prefs.edit().putInt("telemetry_interval_sec", v.coerceIn(15, 3600)).apply()
+        get() = prefs.getInt("telemetry_interval_sec", 5).coerceIn(1, 3600)
+        set(v) = prefs.edit().putInt("telemetry_interval_sec", v.coerceIn(1, 3600)).apply()
 
     var locationIntervalSec: Int
-        get() = prefs.getInt("location_interval_sec", 60).coerceIn(15, 3600)
-        set(v) = prefs.edit().putInt("location_interval_sec", v.coerceIn(15, 3600)).apply()
+        get() = prefs.getInt("location_interval_sec", 15).coerceIn(1, 3600)
+        set(v) = prefs.edit().putInt("location_interval_sec", v.coerceIn(1, 3600)).apply()
 
     val isEnrolled: Boolean
         get() = serverUrl.isNotEmpty() && deviceId.isNotEmpty() && deviceSecret.isNotEmpty()

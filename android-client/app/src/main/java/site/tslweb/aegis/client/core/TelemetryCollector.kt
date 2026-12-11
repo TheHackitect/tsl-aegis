@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
@@ -17,7 +18,9 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,18 +28,40 @@ import site.tslweb.aegis.client.BuildConfig
 import java.io.File
 import java.security.MessageDigest
 
+data class HudSnapshot(
+    val batteryPct: Int,
+    val charging: Boolean,
+    val batteryTempC: Double,
+    val batteryHealth: String,
+    val cpuPct: Double,
+    val ramUsedMB: Long,
+    val ramTotalMB: Long,
+    val storageUsedMB: Long,
+    val storageTotalMB: Long,
+    val netType: String,
+    val wifiSsid: String,
+    val signalDbm: Int,
+    val carrier: String,
+    val simState: String,
+    val mobileDataEnabled: Boolean,
+    val gpsEnabled: Boolean,
+    val adbEnabled: Boolean,
+    val rootStatus: String,
+    val deviceOwner: Boolean,
+    val uptimeSec: Long
+)
+
 object TelemetryCollector {
     private var lastCpuTotal: Long = 0L
     private var lastCpuIdle: Long = 0L
+    private var cachedApps: JSONArray? = null
+    private var lastAppsRefreshMs: Long = 0L
 
     fun isDeviceOwner(context: Context): Boolean {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
         return dpm?.isDeviceOwnerApp(context.packageName) == true
     }
 
-    /**
-     * Computes a deterministic non-PII device identity hash for tamper/re-enrollment verification.
-     */
     @SuppressLint("HardwareIds")
     fun computeIdentityHash(context: Context): String {
         val androidId = try {
@@ -54,16 +79,12 @@ object TelemetryCollector {
         return AegisCrypto.sha256Hex(material.toByteArray(Charsets.UTF_8))
     }
 
-    /**
-     * Returns the SHA-256 fingerprint of this APK's signing certificate for integrity verification.
-     */
     fun getSigningCertSha256(context: Context): String {
         return try {
             val pm = context.packageManager
             val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-                val signers = info.signingInfo?.apkContentsSigners
-                signers?.firstOrNull()?.toByteArray()
+                info.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
             } else {
                 @Suppress("DEPRECATION")
                 val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
@@ -78,20 +99,32 @@ object TelemetryCollector {
     }
 
     private fun readCpuUsagePct(): Double {
+        try {
+            val line = File("/proc/stat").useLines { it.firstOrNull { l -> l.startsWith("cpu ") } }
+            if (line != null) {
+                val parts = line.trim().split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
+                if (parts.size >= 4) {
+                    val idle = parts[3] + parts.getOrElse(4) { 0L }
+                    val total = parts.sum()
+                    val prevTotal = lastCpuTotal
+                    val prevIdle = lastCpuIdle
+                    lastCpuTotal = total
+                    lastCpuIdle = idle
+                    if (prevTotal > 0L && total > prevTotal) {
+                        val diffTotal = (total - prevTotal).toDouble()
+                        val diffIdle = (idle - prevIdle).toDouble()
+                        return (((diffTotal - diffIdle) / diffTotal) * 100.0).coerceIn(0.0, 100.0)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        // Fallback when SELinux restricts /proc/stat: read /proc/loadavg normalized by core count
         return try {
-            val line = File("/proc/stat").useLines { it.firstOrNull { l -> l.startsWith("cpu ") } } ?: return 0.0
-            val parts = line.trim().split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
-            if (parts.size < 4) return 0.0
-            val idle = parts[3] + parts.getOrElse(4) { 0L }
-            val total = parts.sum()
-            val prevTotal = lastCpuTotal
-            val prevIdle = lastCpuIdle
-            lastCpuTotal = total
-            lastCpuIdle = idle
-            if (prevTotal == 0L || total <= prevTotal) return 0.0
-            val diffTotal = (total - prevTotal).toDouble()
-            val diffIdle = (idle - prevIdle).toDouble()
-            (((diffTotal - diffIdle) / diffTotal) * 100.0).coerceIn(0.0, 100.0)
+            val loadStr = File("/proc/loadavg").readText().trim().split(Regex("\\s+")).firstOrNull()
+            val load1m = loadStr?.toDoubleOrNull() ?: return 0.0
+            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+            ((load1m / cores) * 100.0).coerceIn(0.0, 100.0)
         } catch (_: Exception) {
             0.0
         }
@@ -132,7 +165,48 @@ object TelemetryCollector {
         return ssid to rssi
     }
 
+    @SuppressLint("MissingPermission")
+    fun readTelephonySummary(context: Context): JSONObject {
+        val obj = JSONObject()
+        try {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            if (tm != null) {
+                val carrier = tm.networkOperatorName?.takeIf { it.isNotBlank() }
+                    ?: tm.simOperatorName?.takeIf { it.isNotBlank() } ?: "No SIM / Wi-Fi Only"
+                val simState = when (tm.simState) {
+                    TelephonyManager.SIM_STATE_READY -> "READY"
+                    TelephonyManager.SIM_STATE_ABSENT -> "ABSENT"
+                    TelephonyManager.SIM_STATE_PIN_REQUIRED -> "PIN_REQUIRED"
+                    TelephonyManager.SIM_STATE_PUK_REQUIRED -> "PUK_REQUIRED"
+                    TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "LOCKED"
+                    else -> "UNKNOWN"
+                }
+                val dataEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try { tm.isDataEnabled } catch (_: Exception) { false }
+                } else {
+                    false
+                }
+                obj.put("carrier", carrier)
+                obj.put("sim_state", simState)
+                obj.put("country_iso", tm.networkCountryIso ?: "")
+                obj.put("roaming", tm.isNetworkRoaming)
+                obj.put("mobile_data_enabled", dataEnabled)
+            }
+        } catch (_: Exception) {
+            obj.put("carrier", "Unavailable")
+            obj.put("sim_state", "UNKNOWN")
+            obj.put("mobile_data_enabled", false)
+        }
+        return obj
+    }
+
     private fun collectUserAppsSummary(context: Context): JSONArray {
+        val now = System.currentTimeMillis()
+        val existing = cachedApps
+        // Cache user app inventory for 60s so 1-second telemetry ticks stay blazing fast
+        if (existing != null && now - lastAppsRefreshMs < 60_000L) {
+            return existing
+        }
         val arr = JSONArray()
         try {
             val pm = context.packageManager
@@ -143,11 +217,13 @@ object TelemetryCollector {
                 .sorted()
                 .take(40)
                 .forEach { arr.put(it) }
+            cachedApps = arr
+            lastAppsRefreshMs = now
         } catch (_: Exception) {}
         return arr
     }
 
-    fun collect(context: Context, prefs: AegisPrefs): JSONObject {
+    fun snapshot(context: Context): HudSnapshot {
         val batIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
@@ -184,45 +260,76 @@ object TelemetryCollector {
             else -> "OTHER"
         }
 
-        val (wifiSsid, signalDbm) = if (netType == "WIFI") {
-            readWifiDetails(context, caps)
-        } else {
-            "" to 0
-        }
-
-        // Never spawn `su` on every telemetry tick! Reuse cached status or passive check.
-        val rootStatus = RootInspector.detectRootStatus(allowSuProbe = false)
+        val (wifiSsid, signalDbm) = if (netType == "WIFI") readWifiDetails(context, caps) else "" to 0
+        val tel = readTelephonySummary(context)
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val gpsEnabled = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) lm?.isLocationEnabled == true
+            else lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+        } catch (_: Exception) { false }
         val adbEnabled = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
         } catch (_: Exception) { false }
 
+        return HudSnapshot(
+            batteryPct = batteryPct,
+            charging = charging,
+            batteryTempC = tempTenths / 10.0,
+            batteryHealth = health,
+            cpuPct = readCpuUsagePct(),
+            ramUsedMB = ramUsedMB,
+            ramTotalMB = ramTotalMB,
+            storageUsedMB = storageUsedMB,
+            storageTotalMB = storageTotalMB,
+            netType = netType,
+            wifiSsid = wifiSsid.ifEmpty { netType },
+            signalDbm = signalDbm,
+            carrier = tel.optString("carrier", "No SIM"),
+            simState = tel.optString("sim_state", "UNKNOWN"),
+            mobileDataEnabled = tel.optBoolean("mobile_data_enabled", false),
+            gpsEnabled = gpsEnabled,
+            adbEnabled = adbEnabled,
+            rootStatus = RootInspector.detectRootStatus(allowSuProbe = false),
+            deviceOwner = isDeviceOwner(context),
+            uptimeSec = SystemClock.elapsedRealtime() / 1000L
+        )
+    }
+
+    fun collect(context: Context, prefs: AegisPrefs): JSONObject {
+        val snap = snapshot(context)
         val extra = JSONObject().apply {
-            put("adb_enabled", adbEnabled)
+            put("adb_enabled", snap.adbEnabled)
             put("root_shell_authorized", prefs.rootShellAuthorized)
+            put("unattended_owner_access", prefs.unattendedOwnerAccess)
             put("telemetry_interval_sec", prefs.telemetryIntervalSec)
             put("location_interval_sec", prefs.locationIntervalSec)
             put("apk_cert_sha256", getSigningCertSha256(context).take(16))
+            put("carrier", snap.carrier)
+            put("sim_state", snap.simState)
+            put("mobile_data_enabled", snap.mobileDataEnabled)
+            put("gps_enabled", snap.gpsEnabled)
+            put("uptime_sec", snap.uptimeSec)
         }
 
         return JSONObject().apply {
-            put("battery_pct", batteryPct)
-            put("charging", charging)
-            put("battery_temp", tempTenths / 10.0)
-            put("battery_health", health)
-            put("ram_used_mb", ramUsedMB)
-            put("ram_total_mb", ramTotalMB)
-            put("storage_used_mb", storageUsedMB)
-            put("storage_total_mb", storageTotalMB)
-            put("cpu_pct", readCpuUsagePct())
-            put("wifi_ssid", wifiSsid.ifEmpty { netType })
-            put("network_type", netType)
-            put("signal_dbm", signalDbm)
+            put("battery_pct", snap.batteryPct)
+            put("charging", snap.charging)
+            put("battery_temp", snap.batteryTempC)
+            put("battery_health", snap.batteryHealth)
+            put("ram_used_mb", snap.ramUsedMB)
+            put("ram_total_mb", snap.ramTotalMB)
+            put("storage_used_mb", snap.storageUsedMB)
+            put("storage_total_mb", snap.storageTotalMB)
+            put("cpu_pct", snap.cpuPct)
+            put("wifi_ssid", snap.wifiSsid)
+            put("network_type", snap.netType)
+            put("signal_dbm", snap.signalDbm)
             put("running_apps", collectUserAppsSummary(context))
             put("extra_json", extra.toString())
             put("os_version", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             put("security_patch", Build.VERSION.SECURITY_PATCH)
-            put("root_status", rootStatus)
-            put("device_owner", isDeviceOwner(context))
+            put("root_status", snap.rootStatus)
+            put("device_owner", snap.deviceOwner)
             put("app_version", BuildConfig.VERSION_NAME)
         }
     }

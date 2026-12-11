@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -20,13 +21,14 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-const AppVersion = "1.1.0"
+const AppVersion = "1.2.0"
 
 type AgentConfig struct {
 	ServerURL    string `json:"server_url"`
@@ -276,6 +278,45 @@ func runWSLoop(cfg *AgentConfig) {
 	defer conn.Close()
 	log.Printf("Connected to TSL Aegis Hub (%s)", cfg.ServerURL)
 
+	var wsMu sync.Mutex
+	sendJSON := func(v any) error {
+		wsMu.Lock()
+		defer wsMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteJSON(v)
+	}
+
+	stopHB := make(chan struct{})
+	defer close(stopHB)
+	go func() {
+		t := time.NewTicker(20 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopHB:
+				return
+			case <-t.C:
+				_ = sendJSON(map[string]any{
+					"type":      "heartbeat",
+					"device_id": cfg.DeviceID,
+					"timestamp": time.Now().UnixMilli(),
+				})
+			}
+		}
+	}()
+
+	var streamMu sync.Mutex
+	var streamStop chan struct{}
+	stopStream := func() {
+		streamMu.Lock()
+		if streamStop != nil {
+			close(streamStop)
+			streamStop = nil
+		}
+		streamMu.Unlock()
+	}
+	defer stopStream()
+
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
@@ -289,17 +330,98 @@ func runWSLoop(cfg *AgentConfig) {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
-		if env.Type == "command.dispatch" {
+		switch env.Type {
+		case "command.dispatch":
 			var cmd struct {
 				ID          string `json:"id"`
 				Type        string `json:"type"`
 				PayloadJSON string `json:"payload_json"`
 			}
 			if err := json.Unmarshal(env.Payload, &cmd); err == nil {
-				handleCommand(cfg, cmd.ID, cmd.Type, cmd.PayloadJSON)
+				go handleCommand(cfg, cmd.ID, cmd.Type, cmd.PayloadJSON)
+			}
+		case "session.request":
+			var rs struct {
+				ID          string `json:"id"`
+				SessionType string `json:"session_type"`
+				ConfigJSON  string `json:"config_json"`
+			}
+			if err := json.Unmarshal(env.Payload, &rs); err == nil && (rs.SessionType == "pc" || rs.SessionType == "screen") {
+				stopStream()
+				var sCfg struct {
+					FPS int `json:"fps"`
+				}
+				_ = json.Unmarshal([]byte(rs.ConfigJSON), &sCfg)
+				fps := sCfg.FPS
+				if fps <= 0 || fps > 10 {
+					fps = 3
+				}
+				_ = sendJSON(map[string]any{
+					"type":       "session.accepted",
+					"device_id":  cfg.DeviceID,
+					"session_id": rs.ID,
+					"timestamp":  time.Now().UnixMilli(),
+				})
+				ch := make(chan struct{})
+				streamMu.Lock()
+				streamStop = ch
+				streamMu.Unlock()
+				go func(sid string, stopCh chan struct{}, targetFPS int) {
+					ticker := time.NewTicker(time.Second / time.Duration(targetFPS))
+					defer ticker.Stop()
+					for {
+						select {
+						case <-stopCh:
+							return
+						case <-ticker.C:
+							if b64, ok := captureDesktopJPEG(); ok {
+								_ = sendJSON(map[string]any{
+									"type":       "media.frame",
+									"device_id":  cfg.DeviceID,
+									"session_id": sid,
+									"timestamp":  time.Now().UnixMilli(),
+									"payload":    map[string]any{"image_base64": b64},
+								})
+							}
+						}
+					}
+				}(rs.ID, ch, fps)
+			}
+		case "session.end":
+			stopStream()
+		}
+	}
+}
+
+func captureDesktopJPEG() (string, bool) {
+	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("aegis-pc-frame-%d.jpg", time.Now().UnixNano()))
+	defer os.Remove(tmpFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	var attempts []*exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		attempts = []*exec.Cmd{exec.CommandContext(ctx, "screencapture", "-x", "-t", "jpg", tmpFile)}
+	case "windows":
+		ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('%s',[System.Drawing.Imaging.ImageFormat]::Jpeg); $g.Dispose(); $bmp.Dispose()`, tmpFile)
+		attempts = []*exec.Cmd{exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps)}
+	default:
+		attempts = []*exec.Cmd{
+			exec.CommandContext(ctx, "scrot", "-q", "55", "-o", tmpFile),
+			exec.CommandContext(ctx, "import", "-window", "root", "-quality", "55", tmpFile),
+			exec.CommandContext(ctx, "grim", "-t", "jpeg", "-q", "55", tmpFile),
+		}
+	}
+
+	for _, cmd := range attempts {
+		if err := cmd.Run(); err == nil {
+			if raw, err := os.ReadFile(tmpFile); err == nil && len(raw) > 200 {
+				return base64.StdEncoding.EncodeToString(raw), true
 			}
 		}
 	}
+	return "", false
 }
 
 func handleCommand(cfg *AgentConfig, cmdID, cmdType, payloadJSON string) {

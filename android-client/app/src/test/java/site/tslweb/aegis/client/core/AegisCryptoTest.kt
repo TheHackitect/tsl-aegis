@@ -32,4 +32,12 @@ class AegisCryptoTest {
         val st = RootInspector.detectRootStatus(allowSuProbe = false)
         assertTrue(st == "unrooted" || st == "su_available")
     }
+
+    @Test
+    fun adbShellPrefixNormalizationWorks() {
+        assertEquals("dumpsys battery", RootInspector.normalizeAdbCommand("adb shell dumpsys battery"))
+        assertEquals("pm list packages -3", RootInspector.normalizeAdbCommand("ADB SHELL pm list packages -3"))
+        assertEquals("reboot", RootInspector.normalizeAdbCommand("adb reboot"))
+        assertEquals("id", RootInspector.normalizeAdbCommand("id"))
+    }
 }

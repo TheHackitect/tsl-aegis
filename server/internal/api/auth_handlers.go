@@ -14,6 +14,12 @@ import (
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	users, _ := s.store.UserCount()
 	devices, _ := s.store.ListDevices(false)
+	online := 0
+	for i := range devices {
+		if s.isDeviceOnline(&devices[i]) {
+			online++
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":         "ok",
 		"product":        "TSL Aegis",
@@ -23,7 +29,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"uptime_sec":     int64(time.Since(s.startedAt).Seconds()),
 		"initialized":    users > 0,
 		"devices_total":  len(devices),
-		"devices_online": s.hub.OnlineCount(),
+		"devices_online": online,
+		"ws_devices":     s.hub.OnlineCount(),
 		"admins_online":  s.hub.AdminCount(),
 	})
 }

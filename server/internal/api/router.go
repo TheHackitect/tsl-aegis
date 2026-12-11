@@ -285,7 +285,7 @@ func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 				writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 				return
 			}
-		} else if strings.HasPrefix(r.URL.Path, "/api/") {
+		} else if strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/api/v1/device/") {
 			if !s.limiter.Allow("api:" + ip) {
 				writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 				return

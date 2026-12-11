@@ -31,7 +31,7 @@ export function clearTokens() {
   localStorage.removeItem(STORAGE_REFRESH);
 }
 
-async function tryRefresh(): Promise<boolean> {
+export async function tryRefresh(): Promise<boolean> {
   const refresh = localStorage.getItem(STORAGE_REFRESH);
   if (!refresh) return false;
   try {
@@ -89,17 +89,35 @@ export interface WSEnvelope {
 export class AdminSocket {
   private ws: WebSocket | null = null;
   private stopped = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<(env: WSEnvelope) => void>();
+  private consecutiveFailures = 0;
 
   connect() {
     this.stopped = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const token = getAccessToken();
     if (!token) return;
     const base = getServerBaseUrl().replace(/^http/, 'ws');
     const url = `${base}/ws/admin?token=${encodeURIComponent(token)}`;
     try {
-      this.ws = new WebSocket(url);
-      this.ws.onmessage = (ev) => {
+      const sock = new WebSocket(url);
+      this.ws = sock;
+      sock.onopen = () => {
+        this.consecutiveFailures = 0;
+        if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = setInterval(() => {
+          this.send({ type: 'heartbeat' });
+        }, 25000);
+      };
+      sock.onmessage = (ev) => {
         try {
           const parsed = JSON.parse(ev.data) as WSEnvelope;
           this.listeners.forEach((fn) => fn(parsed));
@@ -107,13 +125,28 @@ export class AdminSocket {
           // ignore malformed frames
         }
       };
-      this.ws.onclose = () => {
-        if (!this.stopped) {
-          setTimeout(() => this.connect(), 3500);
+      sock.onclose = async () => {
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
         }
+        this.ws = null;
+        if (this.stopped) return;
+        this.consecutiveFailures += 1;
+        // Refresh access token before reconnecting in case JWT expired (15-min TTL)
+        if (this.consecutiveFailures >= 1) {
+          await tryRefresh();
+        }
+        const delayMs = Math.min(2000 * Math.pow(1.5, this.consecutiveFailures - 1), 10000);
+        this.reconnectTimer = setTimeout(() => this.connect(), delayMs);
+      };
+      sock.onerror = () => {
+        try { sock.close(); } catch {}
       };
     } catch {
-      if (!this.stopped) setTimeout(() => this.connect(), 4000);
+      if (!this.stopped) {
+        this.reconnectTimer = setTimeout(() => this.connect(), 3500);
+      }
     }
   }
 
@@ -132,6 +165,14 @@ export class AdminSocket {
 
   disconnect() {
     this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     this.ws?.close();
     this.ws = null;
   }

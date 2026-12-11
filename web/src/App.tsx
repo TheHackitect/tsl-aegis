@@ -90,7 +90,30 @@ export const App: React.FC = () => {
     const sock = socketRef.current!;
     sock.connect();
     const unsub = sock.subscribe((env) => {
-      if (['device.status', 'device.enrolled', 'device.telemetry', 'device.location', 'security.event'].includes(env.type)) {
+      if (env.type === 'device.telemetry' && env.device_id && env.payload) {
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.id === env.device_id
+              ? { ...d, online: true, last_seen_at: env.payload.recorded_at || new Date().toISOString(), latest_telemetry: env.payload }
+              : d
+          )
+        );
+      } else if (env.type === 'device.location' && env.device_id && env.payload) {
+        setDevices((prev) =>
+          prev.map((d) =>
+            d.id === env.device_id
+              ? { ...d, online: true, last_seen_at: env.payload.recorded_at || new Date().toISOString(), latest_location: env.payload }
+              : d
+          )
+        );
+      } else if (env.type === 'device.status' && env.device_id) {
+        const isOn = !!env.payload?.online;
+        setDevices((prev) => prev.map((d) => (d.id === env.device_id ? { ...d, online: isOn } : d)));
+        setSummary((prev) => {
+          if (!prev) return prev;
+          return prev;
+        });
+      } else if (env.type === 'device.enrolled' || env.type === 'security.event') {
         refreshFleet();
         if (env.type === 'security.event' && env.payload?.title) {
           setToast(`Alert: ${env.payload.title}`);

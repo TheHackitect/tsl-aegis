@@ -2,6 +2,24 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.2.0] - 2026-12-11
+
+### Fixed
+- **24/7 Online Status & WebSocket Stability (`server`, `web`, `android-client`, `pc-agent`)**: Reset server WebSocket read deadlines on every frame/ping/pong, added 20-second JSON heartbeats on both client and admin sockets, auto-refreshed expired 15-minute admin JWT tokens before WebSocket reconnect, added Android `NetworkCallback` auto-reconnect & Doze battery whitelist exemption, and updated server online detection to honor active WebSockets or recent authenticated telemetry.
+- **Map Auto-Zoom / Camera Reset Fixed (`web/src/components/FleetMap.tsx`, `web/src/App.tsx`)**: Stopped calling `fitBounds`/`setView` on every telemetry update and switched fleet WS updates to in-memory React state patches so zoomed-in tracking never jumps or reloads.
+- **Full ADB & System Shell Support (`RootInspector.kt`)**: Normalized `adb shell ...` commands automatically and executed root commands with clean Android `PATH` + `/data/local/tmp` file-backed redirection (`</dev/null`), eliminating Android Binder `Failed transaction (2147483646)` errors on `pm`, `dpm`, `am`, `cmd`, `dumpsys`, `settings`, and `svc`.
+
+### Added / Upgraded
+- **Unrestricted 1-Second Live Telemetry & Location Intervals**: Removed the 15-second floor across client, server, and web UI (`1s`–`3600s` with `1s Live`, `3s`, `5s`, `15s`, `30s` presets) and added direct WebSocket `telemetry.push` / `location.push` ingestion + device API rate-limit exemption for smooth 1-second live tracking.
+- **Real Live Screen, Camera, Audio & Remote PC Streaming**:
+  - `CameraStreamManager.kt`: Real Camera2 rear/front live JPEG streaming with mid-stream live lens flipping and snapshot export.
+  - `AudioStreamManager.kt` + Web Audio API PCM16 live player in `DeviceDetailPage.tsx` with live level meter and mute toggle.
+  - `RootScreenStreamManager.kt` + full interactive remote controls (click-to-tap, drag-to-swipe, Back/Home/Recents/Wake/Vol keys, text injection) for owner-pre-authorized unattended rooted administration.
+  - `pc-agent`: Real desktop screenshot live streaming (`pc`/`screen` sessions) on Linux, macOS, and Windows.
+- **Google Maps Satellite/Hybrid/Roads + Real-Time Admin-to-Device Proximity (`FleetMap.tsx`, `android-admin`)**: Added 5 instant map layers (Google Hybrid, Google Satellite, Google Roads, OpenStreetMap, Tactical Dark), Follow mode, live Admin GPS beacon with distance & compass bearing vector line, and one-tap turn-by-turn Google Maps navigation.
+- **Sci-Fi Tactical 4-Tab Android Client UI (`SciFiHudViews.kt`, `MainActivity.kt`)**: Replaced the single-page stacked layout with a 4-tab HUD (`HUD`, `CONTROL`, `LOGS`, `SERVER`) featuring animated circular Canvas gauges (Battery, CPU, RAM, Storage), live uplink waveform pulse, auto-hidden enrollment form when enrolled, live scrolling log terminal, and responsive visual feedback on every button.
+- **System-Level Lost-Device & Telephony Controls (`AegisDeviceAdminReceiver.kt`, `AegisAgentService.kt`, `AlarmPlayer.kt`)**: Remote Turn-ON GPS (`force_locate`), max-volume recovery alarm siren (`ring_alarm`/`stop_alarm`), lock screen recovery banner (`set_lockscreen_msg`), Telephony/SIM/Carrier intelligence (`telephony_info`), Wi-Fi/Mobile Data toggles, Device Owner auto-grant permissions (`grant_all_permissions`), Wireless ADB toggle, and remote reboot.
+
 ## [1.1.0] - 2026-12-09
 
 ### Fixed

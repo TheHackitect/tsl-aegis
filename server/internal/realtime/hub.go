@@ -29,7 +29,7 @@ type Client struct {
 func NewClient(conn *websocket.Conn, id string, isAdmin bool) *Client {
 	return &Client{
 		conn:    conn,
-		send:    make(chan []byte, 128),
+		send:    make(chan []byte, 256),
 		isAdmin: isAdmin,
 		id:      id,
 	}
