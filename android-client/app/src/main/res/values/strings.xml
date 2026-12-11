@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TSL Aegis Client</string>
-    <string name="device_admin_desc">Enables owner-authorized remote lock and Android Enterprise Device Owner anti-tamper protections for TSL Aegis (Thehackitect Solutions Limited — tslweb.site).</string>
+    <string name="device_admin_desc">TSL Aegis device protection enables owner-authorized remote locking, anti-tamper toggle locks, and enterprise Device Owner controls.</string>
+    <string name="accessibility_service_desc">Enables owner-authorized remote touch, swipe, and navigation keys (Back, Home, Recents) on unrooted devices during remote sessions.</string>
 </resources>

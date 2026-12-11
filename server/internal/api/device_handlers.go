@@ -247,13 +247,38 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	c := getClaims(r)
 	id := r.PathValue("id")
+	dev, err := s.store.GetDevice(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	var req struct {
+		ConfirmDeviceOwnerOverride bool `json:"confirm_device_owner_override"`
+	}
+	_ = readJSON(r, &req)
+	if dev.DeviceOwner && !req.ConfirmDeviceOwnerOverride {
+		writeError(w, http.StatusConflict, "Device Owner safeguard: revoking a Device Owner device disconnects remote control until reactivated. Pass confirm_device_owner_override=true to confirm.")
+		return
+	}
 	if err := s.store.RevokeDevice(id); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to revoke device")
 		return
 	}
 	s.hub.KickDevice(id)
 	_, _ = s.store.CreateSecurityEvent(id, "warning", "device_revoked", "Device credentials revoked by administrator", map[string]any{"actor": c.Email})
-	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.revoke", "device", id, clientIP(r), nil)
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.revoke", "device", id, clientIP(r), map[string]any{"device_owner": dev.DeviceOwner})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleReactivateDevice(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	id := r.PathValue("id")
+	if err := s.store.ReactivateDevice(id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reactivate device")
+		return
+	}
+	_, _ = s.store.CreateSecurityEvent(id, "info", "device_reactivated", "Device credentials restored by administrator", map[string]any{"actor": c.Email})
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.reactivate", "device", id, clientIP(r), nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -566,6 +591,16 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) handleAckAllEvents(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	if err := s.store.AckAllSecurityEvents(); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to acknowledge events")
+		return
+	}
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "event.ack_all", "security_event", "all", clientIP(r), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAckEvent(w http.ResponseWriter, r *http.Request) {

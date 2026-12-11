@@ -117,6 +117,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/devices/{id}", s.requireAuth("viewer", s.handleGetDevice))
 	s.mux.Handle("PATCH /api/v1/devices/{id}", s.requireAuth("admin", s.handleUpdateDevice))
 	s.mux.Handle("POST /api/v1/devices/{id}/revoke", s.requireAuth("admin", s.handleRevokeDevice))
+	s.mux.Handle("POST /api/v1/devices/{id}/reactivate", s.requireAuth("admin", s.handleReactivateDevice))
 	s.mux.Handle("DELETE /api/v1/devices/{id}", s.requireAuth("super_admin", s.handleDeleteDevice))
 	s.mux.Handle("POST /api/v1/devices/{id}/lost-mode", s.requireAuth("admin", s.handleLostMode))
 	s.mux.Handle("POST /api/v1/devices/{id}/lock", s.requireAuth("admin", s.handleRemoteLock))
@@ -138,6 +139,7 @@ func (s *Server) registerRoutes() {
 
 	// Security Events
 	s.mux.Handle("GET /api/v1/events", s.requireAuth("viewer", s.handleListEvents))
+	s.mux.Handle("POST /api/v1/events/ack-all", s.requireAuth("operator", s.handleAckAllEvents))
 	s.mux.Handle("POST /api/v1/events/{id}/ack", s.requireAuth("operator", s.handleAckEvent))
 
 	// Administration: Users, Audit, SMTP, Backups, Versions

@@ -28,7 +28,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const AppVersion = "1.2.0"
+const AppVersion = "1.3.0"
 
 type AgentConfig struct {
 	ServerURL    string `json:"server_url"`
@@ -389,7 +389,178 @@ func runWSLoop(cfg *AgentConfig) {
 			}
 		case "session.end":
 			stopStream()
+		case "remote.input":
+			go handleDesktopRemoteInput(env.Payload)
 		}
+	}
+}
+
+// RustDesk-style cross-platform mouse & keyboard injection for PC Remote Desktop sessions.
+func handleDesktopRemoteInput(raw json.RawMessage) {
+	var p struct {
+		Action string  `json:"action"` // click | dblclick | swipe | scroll | key | text
+		Button string  `json:"button"` // left | right
+		NormX  float64 `json:"norm_x"`
+		NormY  float64 `json:"norm_y"`
+		X1     float64 `json:"x1"`
+		Y1     float64 `json:"y1"`
+		X2     float64 `json:"x2"`
+		Y2     float64 `json:"y2"`
+		DeltaY int     `json:"delta_y"`
+		Key    string  `json:"key"`
+		Ctrl   bool    `json:"ctrl"`
+		Alt    bool    `json:"alt"`
+		Shift  bool    `json:"shift"`
+		Text   string  `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	switch runtime.GOOS {
+	case "linux":
+		w, h := getLinuxScreenSize(ctx)
+		if w <= 0 || h <= 0 {
+			w, h = 1920, 1080
+		}
+		switch p.Action {
+		case "click", "tap":
+			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
+			btn := "1"
+			if p.Button == "right" {
+				btn = "3"
+			}
+			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "click", btn).Run()
+		case "dblclick":
+			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
+			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "click", "--repeat", "2", "1").Run()
+		case "swipe":
+			x1, y1 := int(p.X1*float64(w)), int(p.Y1*float64(h))
+			x2, y2 := int(p.X2*float64(w)), int(p.Y2*float64(h))
+			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x1), strconv.Itoa(y1), "mousedown", "1", "mousemove", strconv.Itoa(x2), strconv.Itoa(y2), "mouseup", "1").Run()
+		case "scroll":
+			btn := "4"
+			if p.DeltaY < 0 {
+				btn = "5"
+			}
+			_ = exec.CommandContext(ctx, "xdotool", "click", "--repeat", "3", btn).Run()
+		case "text":
+			if p.Text != "" {
+				_ = exec.CommandContext(ctx, "xdotool", "type", "--clearmodifiers", p.Text).Run()
+			}
+		case "key":
+			k := mapBrowserKeyToXdo(p.Key)
+			if k != "" {
+				combo := k
+				if p.Ctrl {
+					combo = "ctrl+" + combo
+				}
+				if p.Alt {
+					combo = "alt+" + combo
+				}
+				_ = exec.CommandContext(ctx, "xdotool", "key", combo).Run()
+			}
+		}
+	case "windows":
+		switch p.Action {
+		case "click", "tap", "dblclick":
+			downFlag, upFlag := "0x0002", "0x0004"
+			if p.Button == "right" {
+				downFlag, upFlag = "0x0008", "0x0010"
+			}
+			clicks := 1
+			if p.Action == "dblclick" {
+				clicks = 2
+			}
+			ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $x=[int](%.4f*$b.Width); $y=[int](%.4f*$b.Height); [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point($x,$y); Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int f,int dx,int dy,int c,int i);' -Name U -Namespace W; for($i=0;$i -lt %d;$i++){[W.U]::mouse_event(%s,0,0,0,0);[W.U]::mouse_event(%s,0,0,0,0)}`, p.NormX, p.NormY, clicks, downFlag, upFlag)
+			_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+		case "text":
+			if p.Text != "" {
+				safe := strings.ReplaceAll(p.Text, "'", "''")
+				ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%s')`, safe)
+				_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+			}
+		case "key":
+			sk := mapBrowserKeyToSendKeys(p.Key)
+			if sk != "" {
+				ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%s')`, sk)
+				_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+			}
+		}
+	case "darwin":
+		if p.Action == "text" && p.Text != "" {
+			safe := strings.ReplaceAll(p.Text, `"`, `\"`)
+			_ = exec.CommandContext(ctx, "osascript", "-e", fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, safe)).Run()
+		}
+	}
+}
+
+func getLinuxScreenSize(ctx context.Context) (int, int) {
+	out, err := exec.CommandContext(ctx, "xdotool", "getdisplaygeometry").Output()
+	if err == nil {
+		parts := strings.Fields(string(out))
+		if len(parts) == 2 {
+			w, _ := strconv.Atoi(parts[0])
+			h, _ := strconv.Atoi(parts[1])
+			return w, h
+		}
+	}
+	return 1920, 1080
+}
+
+func mapBrowserKeyToXdo(k string) string {
+	switch k {
+	case "Enter", "Return":
+		return "Return"
+	case "Backspace", "BackSpace":
+		return "BackSpace"
+	case "Escape":
+		return "Escape"
+	case "Tab":
+		return "Tab"
+	case "ArrowUp":
+		return "Up"
+	case "ArrowDown":
+		return "Down"
+	case "ArrowLeft":
+		return "Left"
+	case "ArrowRight":
+		return "Right"
+	case " ":
+		return "space"
+	default:
+		if len(k) == 1 {
+			return k
+		}
+		return k
+	}
+}
+
+func mapBrowserKeyToSendKeys(k string) string {
+	switch k {
+	case "Enter", "Return":
+		return "{ENTER}"
+	case "Backspace", "BackSpace":
+		return "{BACKSPACE}"
+	case "Escape":
+		return "{ESC}"
+	case "Tab":
+		return "{TAB}"
+	case "ArrowUp":
+		return "{UP}"
+	case "ArrowDown":
+		return "{DOWN}"
+	case "ArrowLeft":
+		return "{LEFT}"
+	case "ArrowRight":
+		return "{RIGHT}"
+	default:
+		if len(k) == 1 {
+			return k
+		}
+		return ""
 	}
 }
 

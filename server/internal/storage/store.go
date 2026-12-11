@@ -427,6 +427,16 @@ func (s *Store) RevokeDevice(id string) error {
 	return err
 }
 
+func (s *Store) ReactivateDevice(id string) error {
+	_, err := s.db.Exec(`UPDATE devices SET revoked = 0, status = 'enrolled' WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) AckAllSecurityEvents() error {
+	_, err := s.db.Exec(`UPDATE security_events SET acknowledged = 1 WHERE acknowledged = 0`)
+	return err
+}
+
 func (s *Store) DeleteDevice(id string) error {
 	_, err := s.db.Exec(`DELETE FROM devices WHERE id = ?`, id)
 	return err

@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -32,6 +33,7 @@ import site.tslweb.aegis.client.core.AegisPrefs
 import site.tslweb.aegis.client.core.RootInspector
 import site.tslweb.aegis.client.core.TelemetryCollector
 import site.tslweb.aegis.client.service.AegisAgentService
+import site.tslweb.aegis.client.service.AegisRemoteControlService
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -42,7 +44,6 @@ class MainActivity : AppCompatActivity() {
     private var currentTab = 0
     private var showEnrollEditor = false
 
-    // Shared top HUD & feedback views
     private lateinit var headerBadge: TextView
     private lateinit var feedbackBanner: TextView
     private lateinit var consentBox: LinearLayout
@@ -50,11 +51,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var activeStreamBar: LinearLayout
     private lateinit var activeStreamText: TextView
 
-    // Tab pages & nav buttons
     private val tabPages = mutableListOf<View>()
     private val navBtns = mutableListOf<TextView>()
 
-    // HUD tab widgets
     private lateinit var gaugeBattery: SciFiGaugeView
     private lateinit var gaugeCpu: SciFiGaugeView
     private lateinit var gaugeRam: SciFiGaugeView
@@ -63,16 +62,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hudNetInfo: TextView
     private lateinit var hudSystemInfo: TextView
 
-    // Control tab widgets
     private lateinit var controlStatusText: TextView
     private lateinit var swLocation: Switch
     private lateinit var swRoot: Switch
     private lateinit var swUnattended: Switch
 
-    // Logs tab widget
     private lateinit var logsText: TextView
 
-    // Server tab widgets
     private lateinit var enrolledSummaryCard: LinearLayout
     private lateinit var enrolledSummaryText: TextView
     private lateinit var enrollFormCard: LinearLayout
@@ -97,7 +93,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("result_code", res.resultCode)
                 putExtra("data", res.data)
             }
-            ContextCompat.startForegroundService(this, i)
+            safeStartService(i)
             showBanner("Authorized live screen stream started.", true)
         } else if (sid != null) {
             sendDecision(sid, false)
@@ -112,27 +108,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun safeStartService(intent: Intent) {
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (e: Exception) {
+            showBanner("Service start notice: ${e.message}", false)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = AegisPrefs(this)
         showEnrollEditor = !prefs.isEnrolled
         buildRootUI()
-        // If not enrolled yet, open straight to the Server tab; otherwise open Sci-Fi HUD
         selectTab(if (prefs.isEnrolled) 0 else 3)
         refreshAll()
         if (prefs.isEnrolled) {
-            ContextCompat.startForegroundService(this, Intent(this, AegisAgentService::class.java))
+            safeStartService(Intent(this, AegisAgentService::class.java))
         }
     }
 
     override fun onResume() {
         super.onResume()
         val filter = IntentFilter(AegisAgentService.BROADCAST_STATUS)
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(statusReceiver, filter)
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(statusReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(statusReceiver, filter)
+            }
+        } catch (_: Exception) {}
         startLiveHudLoop()
         refreshAll()
     }
@@ -153,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         hudRefreshJob = scope.launch {
             while (isActive) {
                 refreshAll()
-                delay(2000L)
+                delay(1500L)
             }
         }
     }
@@ -205,7 +210,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#020617"))
         }
 
-        // Top Tactical Header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -240,7 +244,6 @@ class MainActivity : AppCompatActivity() {
         header.addView(headerBadge)
         root.addView(header)
 
-        // Feedback Banner
         feedbackBanner = TextView(this).apply {
             textSize = 12f
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -252,7 +255,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(feedbackBanner)
 
-        // Active Remote Stream Banner
         activeStreamBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -270,13 +272,12 @@ class MainActivity : AppCompatActivity() {
         }
         activeStreamBar.addView(activeStreamText)
         activeStreamBar.addView(makeActionButton("STOP", "#DC2626") {
-            startService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_STOP_MEDIA))
+            safeStartService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_STOP_MEDIA))
             showBanner("Remote media stream stopped.", true)
             refreshAll()
         })
         root.addView(activeStreamBar)
 
-        // Consent Banner (when unattended mode is off)
         consentBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#1E293B", "#FACC15", 12)
@@ -304,7 +305,6 @@ class MainActivity : AppCompatActivity() {
         consentBox.addView(cRow)
         root.addView(consentBox)
 
-        // Main Tab Content Frame
         val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -316,7 +316,6 @@ class MainActivity : AppCompatActivity() {
         tabPages.forEach { contentFrame.addView(it) }
         root.addView(contentFrame)
 
-        // Bottom Tactical Navigation Bar
         val bottomNav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#070D1C"))
@@ -340,7 +339,6 @@ class MainActivity : AppCompatActivity() {
             bottomNav.addView(btn)
         }
         root.addView(bottomNav)
-
         setContentView(root)
     }
 
@@ -367,27 +365,25 @@ class MainActivity : AppCompatActivity() {
         }
         scroll.addView(col)
 
-        // Live Heartbeat Pulse Waveform Card
         val pulseCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#0B1221", "#0EA5E9", 14)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         pulseCard.addView(TextView(this).apply {
-            text = "LIVE UPLINK TELEMETRY PULSE"
+            text = "REAL-TIME DATA THROUGHPUT & CPU TELEMETRY"
             textSize = 10.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
         })
         pulseWave = SciFiPulseWaveView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(106)).apply {
                 topMargin = dp(6)
             }
         }
         pulseCard.addView(pulseWave)
         col.addView(pulseCard)
 
-        // 2x2 Animated Sci-Fi Circular Gauges
         val gaugeSize = dp(148)
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -415,7 +411,6 @@ class MainActivity : AppCompatActivity() {
         row2.addView(gaugeStorage)
         col.addView(row2)
 
-        // Live Radio / Telephony / GPS Card
         val netCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg()
@@ -423,13 +418,13 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
         }
         netCard.addView(TextView(this).apply {
-            text = "RADIO // TELEPHONY // GPS"
+            text = "RADIO // DATA TRAFFIC // GPS"
             textSize = 11f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#22D3EE"))
         })
         hudNetInfo = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E2E8F0"))
             setPadding(0, dp(6), 0, 0)
@@ -437,7 +432,6 @@ class MainActivity : AppCompatActivity() {
         netCard.addView(hudNetInfo)
         col.addView(netCard)
 
-        // Live Security Posture Card
         val sysCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg()
@@ -451,7 +445,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#A78BFA"))
         })
         hudSystemInfo = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, dp(6), 0, 0)
@@ -459,17 +453,16 @@ class MainActivity : AppCompatActivity() {
         sysCard.addView(hudSystemInfo)
         col.addView(sysCard)
 
-        // Responsive Quick Actions Grid
         val actRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
         }
         actRow.addView(makeActionButton("SYNC TELEMETRY", "#0284C7") {
-            startService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_SYNC_NOW))
+            safeStartService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_SYNC_NOW))
             showBanner("Instant telemetry & location sync triggered.", true)
         }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
         actRow.addView(makeActionButton("FORCE GPS FIX", "#059669") {
-            startService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_FORCE_LOCATE))
+            safeStartService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_FORCE_LOCATE))
             showBanner("Enabling location & acquiring fresh GPS fix...", true)
         }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) } })
         col.addView(actRow)
@@ -498,7 +491,6 @@ class MainActivity : AppCompatActivity() {
         statusCard.addView(controlStatusText)
         col.addView(statusCard)
 
-        // Owner Switches Card
         val switchCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg()
@@ -514,15 +506,15 @@ class MainActivity : AppCompatActivity() {
         })
 
         swUnattended = Switch(this).apply {
-            text = "Unattended Owner Access (Lost-Device Instant Screen/Cam/Audio)"
+            text = "Unattended Owner Access (Instant Screen/Cam/Audio)"
             setTextColor(Color.parseColor("#67E8F9"))
             isChecked = prefs.unattendedOwnerAccess
             setPadding(0, dp(6), 0, dp(6))
             setOnCheckedChangeListener { _, checked ->
                 prefs.unattendedOwnerAccess = checked
                 showBanner(
-                    if (checked) "Unattended Owner Access ENABLED — remote screen, camera & audio connect immediately for your admin account."
-                    else "Unattended Owner Access disabled (sessions require on-device tap).",
+                    if (checked) "Unattended Owner Access ENABLED."
+                    else "Unattended Owner Access disabled (requires on-device approval).",
                     true
                 )
                 refreshAll()
@@ -536,13 +528,7 @@ class MainActivity : AppCompatActivity() {
             setOnCheckedChangeListener { _, checked ->
                 prefs.rootShellAuthorized = checked
                 if (checked) {
-                    scope.launch(Dispatchers.IO) {
-                        val st = RootInspector.detectRootStatus(allowSuProbe = true, forceRefresh = true)
-                        withContext(Dispatchers.Main) {
-                            showBanner("Root status verified once: $st (cached — zero toast spam).", st == "rooted")
-                            refreshAll()
-                        }
-                    }
+                    requestMagiskRootProbe()
                 } else {
                     RootInspector.clearCache()
                     showBanner("Root shell execution disabled.", true)
@@ -566,7 +552,6 @@ class MainActivity : AppCompatActivity() {
         switchCard.addView(swLocation)
         col.addView(switchCard)
 
-        // Action Buttons
         fun addControlBtn(label: String, bgHex: String, onClick: () -> Unit) {
             col.addView(makeActionButton(label, bgHex, onClick = onClick).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -575,7 +560,13 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        addControlBtn("Grant All System Permissions (Location / Cam / Mic / Phone)", "#0284C7") {
+        addControlBtn("Request / Verify Magisk Superuser Root Grant", "#B45309") {
+            prefs.rootShellAuthorized = true
+            swRoot.isChecked = true
+            requestMagiskRootProbe()
+        }
+
+        addControlBtn("Grant All System Permissions (SMS/Calls/Contacts/GPS/Cam/Mic)", "#0284C7") {
             scope.launch(Dispatchers.IO) {
                 val (ok, msg) = AegisDeviceAdminReceiver.grantAllPermissions(this@MainActivity, allowRootFallback = prefs.rootShellAuthorized)
                 withContext(Dispatchers.Main) {
@@ -587,7 +578,12 @@ class MainActivity : AppCompatActivity() {
                             Manifest.permission.ACCESS_COARSE_LOCATION,
                             Manifest.permission.CAMERA,
                             Manifest.permission.RECORD_AUDIO,
-                            Manifest.permission.READ_PHONE_STATE
+                            Manifest.permission.READ_PHONE_STATE,
+                            Manifest.permission.READ_SMS,
+                            Manifest.permission.SEND_SMS,
+                            Manifest.permission.READ_CALL_LOG,
+                            Manifest.permission.CALL_PHONE,
+                            Manifest.permission.READ_CONTACTS
                         )
                         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
                         permLauncher.launch(perms.toTypedArray())
@@ -597,13 +593,28 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        addControlBtn("Apply Device Owner Anti-Tamper Hardening", "#059669") {
+        addControlBtn("Apply Device Owner Hardening + Lock Location & Airplane", "#059669") {
             val (ok, msg) = AegisDeviceAdminReceiver.applyDeviceOwnerHardening(this)
             showBanner(msg, ok)
             refreshAll()
         }
 
-        addControlBtn("Exempt From Battery Optimization (24/7 Online Link)", "#4F46E5") {
+        addControlBtn("Enable Unrooted Remote Tap/Nav (Accessibility Settings)", "#4F46E5") {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                showBanner("Enable 'TSL Aegis Remote Navigation' in Accessibility for unrooted remote tap/Back/Home.", true)
+            } catch (e: Exception) {
+                showBanner("Open Settings -> Accessibility manually: ${e.message}", false)
+            }
+        }
+
+        addControlBtn("Grant App Usage Access (Screen Time Analytics)", "#1E293B") {
+            try {
+                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            } catch (_: Exception) {}
+        }
+
+        addControlBtn("Exempt From Battery Optimization (24/7 Online Link)", "#1E293B") {
             scope.launch(Dispatchers.IO) {
                 val (ok, msg) = AegisDeviceAdminReceiver.whitelistBatteryOptimization(this@MainActivity)
                 withContext(Dispatchers.Main) {
@@ -626,6 +637,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         return scroll
+    }
+
+    private fun requestMagiskRootProbe() {
+        showBanner("Requesting root verification via su (approve Magisk popup if shown)...", true)
+        scope.launch(Dispatchers.IO) {
+            val st = RootInspector.detectRootStatus(allowSuProbe = true, forceRefresh = true)
+            withContext(Dispatchers.Main) {
+                if (st == "rooted") {
+                    showBanner("Root GRANTED (uid=0) and cached! Screen streaming & ADB root shell ready.", true)
+                } else {
+                    showBanner("Root status: $st — open Magisk Manager -> Superuser and enable TSL Aegis Client.", false)
+                }
+                refreshAll()
+            }
+        }
     }
 
     private fun buildLogsTab(): View {
@@ -670,7 +696,6 @@ class MainActivity : AppCompatActivity() {
         }
         scroll.addView(col)
 
-        // Connected Server Card (shown when enrolled)
         enrolledSummaryCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#0B1221", "#10B981", 14)
@@ -692,7 +717,7 @@ class MainActivity : AppCompatActivity() {
 
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow.addView(makeActionButton("RECONNECT WS", "#0284C7") {
-            startService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_RECONNECT_WS))
+            safeStartService(Intent(this, AegisAgentService::class.java).setAction(AegisAgentService.ACTION_RECONNECT_WS))
             showBanner("Reconnecting WebSocket uplink...", true)
         }.apply { layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) } })
         btnRow.addView(makeActionButton("SWITCH SERVER", "#334155") {
@@ -718,7 +743,6 @@ class MainActivity : AppCompatActivity() {
         })
         col.addView(enrolledSummaryCard)
 
-        // Enrollment Form Card (HIDDEN automatically when enrolled unless "Switch Server" is tapped!)
         enrollFormCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#0B1221", "#38BDF8", 14)
@@ -765,9 +789,8 @@ class MainActivity : AppCompatActivity() {
     private fun refreshAll() {
         val snap = TelemetryCollector.snapshot(this)
         val online = AegisAgentService.isConnected
-        pulseWave.setOnline(online)
+        pulseWave.pushSample(online, snap.netRxKbps, snap.netTxKbps, snap.cpuPct)
 
-        // Header status badge
         headerBadge.text = if (online) "● ONLINE" else if (prefs.isEnrolled) "◌ LINKING" else "○ STANDBY"
         headerBadge.background = cardBg(
             if (online) "#052E16" else "#1E293B",
@@ -776,7 +799,6 @@ class MainActivity : AppCompatActivity() {
         )
         headerBadge.setTextColor(Color.parseColor(if (online) "#34D399" else "#CBD5E1"))
 
-        // Active stream & consent banners
         val activeType = AegisAgentService.activeSessionType
         if (AegisAgentService.activeSessionId != null && activeType != null) {
             activeStreamBar.visibility = View.VISIBLE
@@ -794,41 +816,21 @@ class MainActivity : AppCompatActivity() {
             consentBox.visibility = View.GONE
         }
 
-        // Animated Sci-Fi Gauges
         val batColor = when {
             snap.charging -> Color.parseColor("#10B981")
             snap.batteryPct <= 20 -> Color.parseColor("#EF4444")
             else -> Color.parseColor("#34D399")
         }
-        gaugeBattery.setMetric(
-            "BATTERY",
-            snap.batteryPct.coerceAtLeast(0).toFloat(),
-            String.format(Locale.US, "%.1f°C %s", snap.batteryTempC, if (snap.charging) "CHG" else "BAT"),
-            batColor
-        )
-        gaugeCpu.setMetric(
-            "CPU LOAD",
-            snap.cpuPct.toFloat(),
-            "${Runtime.getRuntime().availableProcessors()} CORES",
-            Color.parseColor("#38BDF8")
-        )
+        gaugeBattery.setMetric("BATTERY", snap.batteryPct.coerceAtLeast(0).toFloat(), String.format(Locale.US, "%.1f°C %s", snap.batteryTempC, if (snap.charging) "CHG" else "BAT"), batColor)
+        gaugeCpu.setMetric("CPU LOAD", snap.cpuPct.toFloat(), "${Runtime.getRuntime().availableProcessors()} CORES", Color.parseColor("#38BDF8"))
         val ramPct = if (snap.ramTotalMB > 0) (snap.ramUsedMB * 100f) / snap.ramTotalMB else 0f
-        gaugeRam.setMetric(
-            "MEMORY",
-            ramPct,
-            "${snap.ramUsedMB}/${snap.ramTotalMB}MB",
-            Color.parseColor("#818CF8")
-        )
+        gaugeRam.setMetric("MEMORY", ramPct, "${snap.ramUsedMB}/${snap.ramTotalMB}MB", Color.parseColor("#818CF8"))
         val stPct = if (snap.storageTotalMB > 0) (snap.storageUsedMB * 100f) / snap.storageTotalMB else 0f
-        gaugeStorage.setMetric(
-            "STORAGE",
-            stPct,
-            String.format(Locale.US, "%.1f/%.1fGB", snap.storageUsedMB / 1024f, snap.storageTotalMB / 1024f),
-            Color.parseColor("#F59E0B")
-        )
+        gaugeStorage.setMetric("STORAGE", stPct, String.format(Locale.US, "%.1f/%.1fGB", snap.storageUsedMB / 1024f, snap.storageTotalMB / 1024f), Color.parseColor("#F59E0B"))
 
         hudNetInfo.text = buildString {
             appendLine("LINK   : ${snap.netType} (${snap.wifiSsid}) ${if (snap.signalDbm != 0) "${snap.signalDbm} dBm" else ""}")
+            appendLine(String.format(Locale.US, "TRAFFIC: ↓ %.1f KB/s (%.1f MB) | ↑ %.1f KB/s (%.1f MB)", snap.netRxKbps, snap.netRxTotalMB, snap.netTxKbps, snap.netTxTotalMB))
             appendLine("CARRIER: ${snap.carrier} [SIM: ${snap.simState}] • DATA: ${if (snap.mobileDataEnabled) "ON" else "OFF"}")
             appendLine("GPS    : ${if (snap.gpsEnabled) "ENABLED" else "OFF"} • LAST: ${AegisAgentService.lastLocationStr}")
             append("SYNC   : Telemetry ${prefs.telemetryIntervalSec}s | Location ${prefs.locationIntervalSec}s")
@@ -837,23 +839,20 @@ class MainActivity : AppCompatActivity() {
         hudSystemInfo.text = buildString {
             appendLine("OWNER  : ${if (snap.deviceOwner) "DEVICE OWNER ACTIVE" else if (AegisDeviceAdminReceiver.isAdminActive(this@MainActivity)) "Device Admin Only" else "Not Provisioned"}")
             appendLine("ROOT   : ${snap.rootStatus.uppercase()} (Shell: ${if (prefs.rootShellAuthorized) "AUTH" else "OFF"})")
-            appendLine("ACCESS : ${if (prefs.unattendedOwnerAccess) "UNATTENDED OWNER MODE" else "On-Device Consent Mode"}")
+            appendLine("CONTROL: ${if (prefs.unattendedOwnerAccess) "UNATTENDED" else "Consent"} • Accessibility: ${if (AegisRemoteControlService.instance != null) "ON" else "OFF"}")
             append("UPTIME : ${snap.uptimeSec / 3600}h ${(snap.uptimeSec % 3600) / 60}m • ADB: ${if (snap.adbEnabled) "ON" else "OFF"}")
         }
 
-        // Control Tab Status
         controlStatusText.text = buildString {
             appendLine("Device Admin : ${if (AegisDeviceAdminReceiver.isAdminActive(this@MainActivity)) "ACTIVE" else "INACTIVE"}")
             appendLine("Device Owner : ${if (snap.deviceOwner) "PROTECTED (Full MDM)" else "Not Provisioned"}")
             appendLine("Root Access  : ${snap.rootStatus} (${if (prefs.rootShellAuthorized) "Authorized" else "Disabled"})")
-            append("Unattended   : ${if (prefs.unattendedOwnerAccess) "ENABLED (24/7 Lost-Device Ready)" else "Disabled"}")
+            append("Accessibility: ${if (AegisRemoteControlService.instance != null) "ACTIVE (Unrooted Tap/Nav Ready)" else "Disabled"}")
         }
 
-        // Logs Tab
         val logs = AegisAgentService.getRecentLogs()
         logsText.text = if (logs.isEmpty()) "No activity logged yet." else logs.joinToString("\n")
 
-        // Server Tab (HIDE enrollment form when enrolled unless toggled open!)
         if (prefs.isEnrolled) {
             enrolledSummaryCard.visibility = View.VISIBLE
             enrollFormCard.visibility = if (showEnrollEditor) View.VISIBLE else View.GONE
@@ -879,7 +878,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Release Device Owner?")
-            .setMessage("Clears uninstall/factory-reset blocks and releases Device Owner status so you can uninstall or migrate. Continue?")
+            .setMessage("Clears all toggle locks and releases Device Owner status so you can uninstall or migrate. Continue?")
             .setPositiveButton("Release") { _, _ ->
                 val (ok, msg) = AegisDeviceAdminReceiver.releaseDeviceOwner(this)
                 showBanner(msg, ok)
@@ -892,7 +891,7 @@ class MainActivity : AppCompatActivity() {
     private fun approvePendingSession() {
         val sid = AegisAgentService.pendingSessionId ?: return
         val type = AegisAgentService.pendingSessionType ?: return
-        if (type == "screen" && !(prefs.rootShellAuthorized && RootInspector.hasSuBinary())) {
+        if (type == "screen" && RootInspector.detectRootStatus(allowSuProbe = false) != "rooted") {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenConsentLauncher.launch(mpm.createScreenCaptureIntent())
         } else {
@@ -907,7 +906,7 @@ class MainActivity : AppCompatActivity() {
             putExtra("session_id", sessionId)
             putExtra("accepted", accepted)
         }
-        startService(i)
+        safeStartService(i)
     }
 
     private fun enrollDevice() {
@@ -953,8 +952,8 @@ class MainActivity : AppCompatActivity() {
                     prefs.deviceName = label
                     withContext(Dispatchers.Main) {
                         showEnrollEditor = false
-                        ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, AegisAgentService::class.java))
-                        showBanner("Enrolled successfully! Live protection active.", true)
+                        safeStartService(Intent(this@MainActivity, AegisAgentService::class.java))
+                        showBanner("Enrolled successfully! Protection service active.", true)
                         selectTab(0)
                     }
                 }

@@ -2,6 +2,22 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.3.0] - 2026-12-11
+
+### Fixed
+- **Unrooted Android 14/15 Crash Fix (Redmi / HyperOS / MIUI)** (`AegisAgentService.kt`, `MainActivity.kt`, `TelemetryCollector.kt`): Switched startup `startForeground` to Android 14/15-compliant `ServiceCompat.startForeground(..., FOREGROUND_SERVICE_TYPE_DATA_SYNC)` and dynamically promote media types only when authorized, eliminating `SecurityException` crashes on unrooted devices.
+- **Android 8–10 Device Owner Location Control Fix** (`AegisDeviceAdminReceiver.kt`): Added official `dpm.setSecureSetting(admin, Settings.Secure.LOCATION_MODE, "3")` support for API 26–29 (Android 8/9/10) alongside `dpm.setLocationEnabled()` for API 30+, so remote GPS activation works via Device Owner without needing `su`.
+- **Screen Streaming & Quick Controls Reliability** (`AegisAgentService.kt`, `RootScreenStreamManager.kt`, `AegisRemoteControlService.kt`): Fail-fast detection when Magisk Superuser has not yet been granted to a newly installed UID (with interactive foreground "Request Magisk Root Grant" button + automatic `MediaProjection` fallback), plus optional `AegisRemoteControlService` (`AccessibilityService`) for tap/swipe/Back/Home/Recents on unrooted devices.
+- **Silent Discreet Background Service Notification** (`AegisAgentService.kt`): Removed verbose live-activity status messages from the system notification list; all activity logs stream silently to the management server and in-app Logs tab.
+
+### Added / Upgraded
+- **Real Data-Driven Telemetry Pulse & Live Network Traffic (Up/Down KB/s & Total MB)**: Replaced dummy waveform with a real multi-channel live telemetry oscilloscope (`SciFiPulseWaveView`, `TrafficStats`) and added matching glowing Sci-Fi SVG Gauges + Real-Time Download/Upload Throughput Charts with legend in the Web Portal and Mobile Admin app.
+- **Granular Device Owner Toggle Locks (`apply_toggle_locks`)**: Lock/unlock Location toggle, Mobile Data config, Wi-Fi config, Airplane Mode, Factory Reset, Safe Boot, App Uninstall, USB File Transfer, and Add User directly from the dashboard.
+- **Full Telephony, SMS, Calls, Contacts, Storage File Manager, Accounts & App Usage (`DeviceDataManager.kt`, `SmsEventReceiver.kt`, `DeviceDetailPage.tsx`)**: Dual-SIM/radio intelligence, live SMS inbox/sent viewer + custom SMS composer + live incoming SMS alerts, remote dialer & call logs, searchable contacts, interactive storage browser with file download & delete, synced accounts inspector, and 24h/7d app usage analytics.
+- **RustDesk-Style Cross-Platform PC Remote Desktop (`pc-agent/main.go`, `DeviceDetailPage.tsx`)**: Added mouse left/right/double click, drag, wheel scroll, and live keyboard capture for Linux (`xdotool`), Windows (PowerShell `user32.dll`/`SendKeys`), and macOS (`osascript`).
+- **Device-Owner Credential & Enrollment Token Safeguards (`server`, `AdminPages.tsx`)**: Clarified onboarding-only enrollment token isolation, added `confirm_device_owner_override` safeguard against accidental Device Owner revocation, and added `POST /api/v1/devices/{id}/reactivate` to restore revoked devices anytime.
+- **Filterable Security Audit Center (`AdminPages.tsx`)**: Added search, severity/ack/category filters, bulk Acknowledge All, JSON export, and a Forensic Audit Hash-Chain Inspector modal.
+
 ## [1.2.0] - 2026-12-11
 
 ### Fixed
