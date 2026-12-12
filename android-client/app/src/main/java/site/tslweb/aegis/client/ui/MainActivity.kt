@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var nameInput: EditText
 
     private var hudRefreshJob: Job? = null
+    private var lastRefreshMs: Long = 0L
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         val granted = results.values.count { it }
@@ -493,12 +494,12 @@ class MainActivity : AppCompatActivity() {
 
         val switchCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardBg()
+            background = cardBg("#0B1221", "#0EA5E9", 14)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
         }
         switchCard.addView(TextView(this).apply {
-            text = "OWNER AUTHORIZATION CONTROLS"
+            text = "STANDARD CONTROLS (ALL PHONES — ROOTED & UNROOTED)"
             textSize = 11f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
@@ -506,7 +507,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         swUnattended = Switch(this).apply {
-            text = "Unattended Owner Access (Instant Screen/Cam/Audio)"
+            text = "Unattended Owner Access (Instant Cam / Audio / Control)"
             setTextColor(Color.parseColor("#67E8F9"))
             isChecked = prefs.unattendedOwnerAccess
             setPadding(0, dp(6), 0, dp(6))
@@ -517,23 +518,7 @@ class MainActivity : AppCompatActivity() {
                     else "Unattended Owner Access disabled (requires on-device approval).",
                     true
                 )
-                refreshAll()
-            }
-        }
-        swRoot = Switch(this).apply {
-            text = "Authorize Root (su) & Full ADB Shell Controls"
-            setTextColor(Color.parseColor("#FCD34D"))
-            isChecked = prefs.rootShellAuthorized
-            setPadding(0, dp(6), 0, dp(6))
-            setOnCheckedChangeListener { _, checked ->
-                prefs.rootShellAuthorized = checked
-                if (checked) {
-                    requestMagiskRootProbe()
-                } else {
-                    RootInspector.clearCache()
-                    showBanner("Root shell execution disabled.", true)
-                    refreshAll()
-                }
+                refreshAll(force = true)
             }
         }
         swLocation = Switch(this).apply {
@@ -544,29 +529,22 @@ class MainActivity : AppCompatActivity() {
             setOnCheckedChangeListener { _, checked ->
                 prefs.locationEnabled = checked
                 showBanner(if (checked) "Location tracking enabled." else "Location tracking paused.", true)
-                refreshAll()
+                refreshAll(force = true)
             }
         }
         switchCard.addView(swUnattended)
-        switchCard.addView(swRoot)
         switchCard.addView(swLocation)
         col.addView(switchCard)
 
-        fun addControlBtn(label: String, bgHex: String, onClick: () -> Unit) {
-            col.addView(makeActionButton(label, bgHex, onClick = onClick).apply {
+        fun addControlBtn(parent: LinearLayout, label: String, bgHex: String, onClick: () -> Unit) {
+            parent.addView(makeActionButton(label, bgHex, onClick = onClick).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(10)
+                    topMargin = dp(8)
                 }
             })
         }
 
-        addControlBtn("Request / Verify Magisk Superuser Root Grant", "#B45309") {
-            prefs.rootShellAuthorized = true
-            swRoot.isChecked = true
-            requestMagiskRootProbe()
-        }
-
-        addControlBtn("Grant All System Permissions (SMS/Calls/Contacts/GPS/Cam/Mic)", "#0284C7") {
+        addControlBtn(switchCard, "Grant Standard Permissions (SMS/Calls/Contacts/GPS/Cam/Mic)", "#0284C7") {
             scope.launch(Dispatchers.IO) {
                 val (ok, msg) = AegisDeviceAdminReceiver.grantAllPermissions(this@MainActivity, allowRootFallback = prefs.rootShellAuthorized)
                 withContext(Dispatchers.Main) {
@@ -588,18 +566,11 @@ class MainActivity : AppCompatActivity() {
                         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
                         permLauncher.launch(perms.toTypedArray())
                     }
-                    refreshAll()
+                    refreshAll(force = true)
                 }
             }
         }
-
-        addControlBtn("Apply Device Owner Hardening + Lock Location & Airplane", "#059669") {
-            val (ok, msg) = AegisDeviceAdminReceiver.applyDeviceOwnerHardening(this)
-            showBanner(msg, ok)
-            refreshAll()
-        }
-
-        addControlBtn("Enable Unrooted Remote Tap/Nav (Accessibility Settings)", "#4F46E5") {
+        addControlBtn(switchCard, "Enable Unrooted Remote Tap/Nav (Accessibility Settings)", "#4F46E5") {
             try {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 showBanner("Enable 'TSL Aegis Remote Navigation' in Accessibility for unrooted remote tap/Back/Home.", true)
@@ -607,24 +578,10 @@ class MainActivity : AppCompatActivity() {
                 showBanner("Open Settings -> Accessibility manually: ${e.message}", false)
             }
         }
-
-        addControlBtn("Grant App Usage Access (Screen Time Analytics)", "#1E293B") {
-            try {
-                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-            } catch (_: Exception) {}
+        addControlBtn(switchCard, "Grant App Usage Access (Screen Time Analytics)", "#1E293B") {
+            try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) {}
         }
-
-        addControlBtn("Exempt From Battery Optimization (24/7 Online Link)", "#1E293B") {
-            scope.launch(Dispatchers.IO) {
-                val (ok, msg) = AegisDeviceAdminReceiver.whitelistBatteryOptimization(this@MainActivity)
-                withContext(Dispatchers.Main) {
-                    showBanner(msg, ok)
-                    refreshAll()
-                }
-            }
-        }
-
-        addControlBtn("Enable Device Admin (Remote Lock)", "#1E293B") {
+        addControlBtn(switchCard, "Enable Device Admin (Remote Lock)", "#1E293B") {
             val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, AegisDeviceAdminReceiver.componentName(this@MainActivity))
                 putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Enables owner-authorized remote lock and anti-tamper policies.")
@@ -632,9 +589,80 @@ class MainActivity : AppCompatActivity() {
             startActivity(i)
         }
 
-        addControlBtn("Release Device Owner (Safe Uninstall / Migration)", "#7F1D1D") {
+        // Enterprise Device Owner Card
+        val doCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#0B1221", "#10B981", 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
+        }
+        doCard.addView(TextView(this).apply {
+            text = "ENTERPRISE DEVICE OWNER MDM (ALL PHONES — NO ROOT NEEDED)"
+            textSize = 11f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#10B981"))
+            setPadding(0, 0, 0, dp(4))
+        })
+        addControlBtn(doCard, "Apply Device Owner Hardening + Lock Location & Airplane", "#059669") {
+            val (ok, msg) = AegisDeviceAdminReceiver.applyDeviceOwnerHardening(this)
+            showBanner(msg, ok)
+            refreshAll(force = true)
+        }
+        addControlBtn(doCard, "Release Device Owner (Safe Uninstall / Migration)", "#7F1D1D") {
             confirmReleaseDeviceOwner()
         }
+        col.addView(doCard)
+
+        // Root-Only Privileges Card (cleanly separated from standard unrooted features!)
+        val hasRootBin = RootInspector.hasSuBinary()
+        val rootCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#0B1221", if (hasRootBin) "#F59E0B" else "#334155", 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
+        }
+        rootCard.addView(TextView(this).apply {
+            text = if (hasRootBin) "ROOT-ENHANCED PRIVILEGES (ROOTED DEVICE DETECTED)" else "ROOT-ENHANCED PRIVILEGES (UNROOTED DEVICE — INACTIVE)"
+            textSize = 11f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (hasRootBin) "#F59E0B" else "#64748B"))
+            setPadding(0, 0, 0, dp(6))
+        })
+        swRoot = Switch(this).apply {
+            text = if (hasRootBin) "Persistent Root (su) Shell & Unattended Framebuffer Stream" else "Root binary not present (standard unrooted mode active)"
+            setTextColor(Color.parseColor(if (hasRootBin) "#FCD34D" else "#64748B"))
+            isEnabled = hasRootBin
+            isChecked = hasRootBin && prefs.rootShellAuthorized
+            setPadding(0, dp(4), 0, dp(6))
+            setOnCheckedChangeListener { _, checked ->
+                prefs.rootShellAuthorized = checked
+                if (checked) {
+                    requestMagiskRootProbe()
+                } else {
+                    RootInspector.clearCache()
+                    showBanner("Persistent root shell closed and disabled.", true)
+                    refreshAll(force = true)
+                }
+            }
+        }
+        rootCard.addView(swRoot)
+        if (hasRootBin) {
+            addControlBtn(rootCard, "Request / Verify Magisk Superuser Root Grant (Once)", "#B45309") {
+                prefs.rootShellAuthorized = true
+                swRoot.isChecked = true
+                requestMagiskRootProbe()
+            }
+            addControlBtn(rootCard, "Exempt From Battery Optimization (24/7 Doze Whitelist)", "#1E293B") {
+                scope.launch(Dispatchers.IO) {
+                    val (ok, msg) = AegisDeviceAdminReceiver.whitelistBatteryOptimization(this@MainActivity)
+                    withContext(Dispatchers.Main) {
+                        showBanner(msg, ok)
+                        refreshAll(force = true)
+                    }
+                }
+            }
+        }
+        col.addView(rootCard)
 
         return scroll
     }
@@ -786,7 +814,10 @@ class MainActivity : AppCompatActivity() {
         return scroll
     }
 
-    private fun refreshAll() {
+    private fun refreshAll(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastRefreshMs < 800L) return
+        lastRefreshMs = now
         val snap = TelemetryCollector.snapshot(this)
         val online = AegisAgentService.isConnected
         pulseWave.pushSample(online, snap.netRxKbps, snap.netTxKbps, snap.cpuPct)

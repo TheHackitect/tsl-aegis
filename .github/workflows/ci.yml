@@ -37,6 +37,9 @@ jobs:
       - name: Test & Build Desktop Controller + VPS Deployer
         working-directory: desktop
         run: pnpm install && pnpm test && pnpm build:ts
+      - name: Test & Build Desktop Device Client (Linux/Windows/macOS)
+        working-directory: desktop-client
+        run: pnpm install && pnpm test && pnpm build:ts
 
   android-apps:
     runs-on: ubuntu-latest

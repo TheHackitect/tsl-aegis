@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Lock, AlertTriangle, Terminal, Monitor, Camera, Mic, MapPin, ShieldCheck, ShieldAlert,
+  ArrowLeft, Lock, AlertTriangle, Terminal, Monitor, Camera, Mic, MicOff, MapPin, ShieldCheck, ShieldAlert,
   Send, RefreshCw, Ban, Trash2, Volume2, VolumeX, BellRing, BellOff, Wifi, Signal, RotateCw,
-  Power, ChevronLeft, Home, Square, Download, Radio, Wrench, Phone, MessageSquare, Users,
-  FolderOpen, FileText, ArrowUpCircle, Keyboard, Activity, Clock, Shield, Unlock,
+  Power, ChevronLeft, Home, Square, Download, Radio, Wrench, Phone, PhoneIncoming, PhoneOff, MessageSquare, Users,
+  FolderOpen, FileText, ArrowUpCircle, Keyboard, Activity, Clock, Shield, Unlock, Globe, StopCircle,
 } from 'lucide-react';
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid, Legend } from 'recharts';
 import { apiFetch, type AdminSocket } from '../api/client';
@@ -57,12 +57,15 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   const [shellInput, setShellInput] = useState('');
   const [useRoot, setUseRoot] = useState(false);
   const [lostMessage, setLostMessage] = useState('This device is protected by Thehackitect Solutions Limited (TSL Aegis). Please contact the owner.');
-  const [liveFrame, setLiveFrame] = useState<string | null>(null);
+  const [hasLiveFrame, setHasLiveFrame] = useState(false);
   const [frameCount, setFrameCount] = useState(0);
   const [activeSession, setActiveSession] = useState<RemoteSession | null>(null);
   const [resolution, setResolution] = useState('720p');
   const [fps, setFps] = useState(10);
   const [cameraLens, setCameraLens] = useState<'back' | 'front'>('back');
+  const [withAudio, setWithAudio] = useState(true);
+  const [streamAudioOn, setStreamAudioOn] = useState(false);
+  const [showFnKeys, setShowFnKeys] = useState(false);
   const [remoteText, setRemoteText] = useState('');
   const [captureKeyboard, setCaptureKeyboard] = useState(false);
   const [telemetrySec, setTelemetrySec] = useState(5);
@@ -71,7 +74,14 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   const [notice, setNotice] = useState('');
   const [noticeTone, setNoticeTone] = useState<'info' | 'ok' | 'err'>('info');
 
-  // Telephony, SMS, Calls, Contacts state
+  // Flicker-free double-buffered canvas refs
+  const streamCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latestFrameUrlRef = useRef<string | null>(null);
+  const lastMoveSentRef = useRef<number>(0);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef<boolean>(false);
+
+  // Telephony, SMS, Calls, Contacts & VoIP/SIP state
   const [telephonyFull, setTelephonyFull] = useState<any>(null);
   const [smsList, setSmsList] = useState<any[]>([]);
   const [smsBox, setSmsBox] = useState<'all' | 'inbox' | 'sent'>('all');
@@ -79,6 +89,17 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   const [smsBody, setSmsBody] = useState('');
   const [callLogs, setCallLogs] = useState<any[]>([]);
   const [dialNumber, setDialNumber] = useState('');
+  const [dialSpeaker, setDialSpeaker] = useState(true);
+  const [callSpeakerOn, setCallSpeakerOn] = useState(false);
+  const [callMicMuted, setCallMicMuted] = useState(false);
+  const [callVolumePct, setCallVolumePct] = useState(80);
+  const [sipServer, setSipServer] = useState('');
+  const [sipPort, setSipPort] = useState(5060);
+  const [sipUsername, setSipUsername] = useState('');
+  const [sipPassword, setSipPassword] = useState('');
+  const [sipDisplayName, setSipDisplayName] = useState('TSL Aegis');
+  const [sipTarget, setSipTarget] = useState('');
+  const [sipStatus, setSipStatus] = useState<any>(null);
   const [contacts, setContacts] = useState<any[]>([]);
   const [contactFilter, setContactFilter] = useState('');
 
@@ -226,6 +247,20 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
           setUsageGranted(!!parsed.usage_stats_granted);
           flash(`Loaded ${(parsed.apps || []).length} apps (usage access: ${parsed.usage_stats_granted ? 'active' : 'limited'}).`, 'ok');
           break;
+        case 'sip_status':
+        case 'sip_register':
+        case 'sip_configure':
+        case 'sip_dial':
+        case 'sip_hangup':
+          setSipStatus(parsed);
+          flash(parsed.message || `SIP ${cmdType}: ${parsed.status || (parsed.registered ? 'Registered' : 'Updated')}`, parsed.ok === false ? 'err' : 'ok');
+          break;
+        case 'call_audio_control':
+          if (typeof parsed.speakerphone === 'boolean') setCallSpeakerOn(parsed.speakerphone);
+          if (typeof parsed.mic_muted === 'boolean') setCallMicMuted(parsed.mic_muted);
+          if (typeof parsed.volume_pct === 'number') setCallVolumePct(parsed.volume_pct);
+          flash(`Call Audio updated: Speaker=${parsed.speakerphone ? 'ON' : 'OFF'}, Mic=${parsed.mic_muted ? 'MUTED' : 'LIVE'}, Vol=${parsed.volume_pct ?? callVolumePct}%`, 'ok');
+          break;
       }
     } catch {
       if (stdout) flash(stdout.slice(0, 160), 'ok');
@@ -302,25 +337,47 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
           flash(env.payload.title, 'err');
         }
       } else if (env.type === 'media.frame' && env.payload?.image_base64) {
-        setLiveFrame(`data:image/jpeg;base64,${env.payload.image_base64}`);
+        const dataUrl = `data:image/jpeg;base64,${env.payload.image_base64}`;
+        latestFrameUrlRef.current = dataUrl;
+        const img = new Image();
+        img.onload = () => {
+          const canvas = streamCanvasRef.current;
+          if (!canvas) return;
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) ctx.drawImage(img, 0, 0);
+        };
+        img.src = dataUrl;
+        setHasLiveFrame((prev) => (prev ? prev : true));
         setFrameCount((n) => n + 1);
       } else if (env.type === 'media.audio' && env.payload?.audio_base64) {
         playPcm16Base64(env.payload.audio_base64, env.payload.sample_rate || 16000);
-      } else if (env.type === 'session.accepted' || env.type === 'session.denied' || env.type === 'session.ended') {
+      } else if (env.type === 'session.created' || env.type === 'session.accepted' || env.type === 'session.denied' || env.type === 'session.ended') {
         apiFetch<{ sessions: RemoteSession[] }>(`/api/v1/devices/${deviceId}/sessions`)
           .then((r) => {
-            setSessions(r.sessions || []);
-            const cur = (r.sessions || []).find((x) => x.status === 'active' || x.status === 'pending_consent');
+            const list = r.sessions || [];
+            setSessions(list);
+            const cur = list.find((x) => x.status === 'active' || x.status === 'pending_consent');
             setActiveSession(cur || null);
+            if (!cur) {
+              setHasLiveFrame(false);
+              latestFrameUrlRef.current = null;
+              setStreamAudioOn(false);
+              setAudioLevel(0);
+              setCaptureKeyboard(false);
+            }
           })
           .catch(() => {});
         if (env.type === 'session.accepted') {
+          if (env.payload && typeof env.payload.with_audio === 'boolean') {
+            setStreamAudioOn(env.payload.with_audio);
+          }
           flash('Remote session ACTIVE and streaming live.', 'ok');
-        } else {
-          setLiveFrame(null);
-          setActiveSession(null);
-          setAudioLevel(0);
-          flash(env.type === 'session.denied' ? 'Session denied on device.' : 'Remote session ended.', 'info');
+        } else if (env.type === 'session.denied' || env.type === 'session.ended') {
+          flash(env.type === 'session.denied' ? 'Session denied on device.' : 'Remote session terminated.', 'info');
         }
       }
     });
@@ -331,10 +388,12 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
     };
   }, [deviceId]);
 
-  // RustDesk-style live keyboard capture listener when enabled on Remote tab
+  // RustDesk-style live keyboard capture listener when enabled on Remote tab (PC & Android)
   useEffect(() => {
     if (!captureKeyboard || !activeSession) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      // Ignore bare modifier presses; send actual keys with modifier flags
+      if (e.key === 'Control' || e.key === 'Alt' || e.key === 'Shift' || e.key === 'Meta') return;
       e.preventDefault();
       sendRemoteInput({
         action: 'key',
@@ -384,23 +443,39 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
     await dispatchCommand('Shell', 'shell', { command }, useRoot);
   };
 
-  const requestSession = async (sessionType: RemoteSession['session_type'], extraCfg: Record<string, any> = {}) => {
-    if (sessionType === 'audio') {
+  const requestSession = async (
+    sessionType: RemoteSession['session_type'],
+    extraCfg: Record<string, any> = {},
+    joinIfActive = false
+  ) => {
+    const wantAudio = sessionType === 'audio' || ((sessionType === 'screen' || sessionType === 'camera' || sessionType === 'pc') && withAudio);
+    if (wantAudio) {
       ensureAudioContext();
       setAudioChunks(0);
     }
     setBusyAction(`session-${sessionType}`);
     setFrameCount(0);
+    setHasLiveFrame(false);
+    latestFrameUrlRef.current = null;
     try {
-      const res = await apiFetch<{ session: RemoteSession; delivered: boolean }>(`/api/v1/devices/${deviceId}/sessions`, {
+      const res = await apiFetch<{ session: RemoteSession; delivered: boolean; joined?: boolean }>(`/api/v1/devices/${deviceId}/sessions`, {
         method: 'POST',
         body: JSON.stringify({
           session_type: sessionType,
-          config: { resolution, fps, lens: cameraLens, sample_rate: 16000, ...extraCfg },
+          join_if_active: joinIfActive,
+          config: { resolution, fps, lens: cameraLens, sample_rate: 16000, with_audio: wantAudio, ...extraCfg },
         }),
       });
       setActiveSession(res.session);
-      flash(res.delivered ? `Started ${sessionType.toUpperCase()} session — connecting...` : 'Session queued (device offline).', 'ok');
+      setStreamAudioOn(wantAudio);
+      flash(
+        res.joined
+          ? `Attached to live ${sessionType.toUpperCase()} stream.`
+          : res.delivered
+            ? `Started ${sessionType.toUpperCase()} stream${wantAudio && sessionType !== 'audio' ? ' + LIVE AUDIO' : ''}...`
+            : 'Session queued (device offline).',
+        'ok'
+      );
       const sRes = await apiFetch<{ sessions: RemoteSession[] }>(`/api/v1/devices/${deviceId}/sessions`);
       setSessions(sRes.sessions || []);
     } catch (e: any) {
@@ -410,18 +485,21 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
     }
   };
 
-  const endSession = async () => {
-    if (!activeSession) return;
+  const endSessionById = async (sid: string) => {
     setCaptureKeyboard(false);
-    setBusyAction('end-session');
+    setBusyAction(`end-${sid}`);
     try {
-      await apiFetch(`/api/v1/sessions/${activeSession.id}/end`, {
+      await apiFetch(`/api/v1/sessions/${sid}/end`, {
         method: 'POST',
         body: JSON.stringify({ device_id: deviceId }),
       });
-      setActiveSession(null);
-      setLiveFrame(null);
-      setAudioLevel(0);
+      if (activeSession?.id === sid) {
+        setActiveSession(null);
+        setHasLiveFrame(false);
+        latestFrameUrlRef.current = null;
+        setStreamAudioOn(false);
+        setAudioLevel(0);
+      }
       flash('Remote session terminated.', 'info');
       const sRes = await apiFetch<{ sessions: RemoteSession[] }>(`/api/v1/devices/${deviceId}/sessions`);
       setSessions(sRes.sessions || []);
@@ -430,6 +508,43 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const endAllSessions = async () => {
+    setCaptureKeyboard(false);
+    setBusyAction('end-all-sessions');
+    try {
+      const res = await apiFetch<{ closed_count: number }>(`/api/v1/devices/${deviceId}/sessions/end-all`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setActiveSession(null);
+      setHasLiveFrame(false);
+      latestFrameUrlRef.current = null;
+      setStreamAudioOn(false);
+      setAudioLevel(0);
+      flash(`Terminated all active streams (${res.closed_count} closed).`, 'ok');
+      const sRes = await apiFetch<{ sessions: RemoteSession[] }>(`/api/v1/devices/${deviceId}/sessions`);
+      setSessions(sRes.sessions || []);
+    } catch (e: any) {
+      flash(e.message, 'err');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const toggleLiveAudio = () => {
+    if (!activeSession) return;
+    const next = !streamAudioOn;
+    if (next) ensureAudioContext();
+    setStreamAudioOn(next);
+    socket.send({
+      type: 'session.control',
+      device_id: deviceId,
+      session_id: activeSession.id,
+      payload: { action: 'toggle_audio', enabled: next },
+    });
+    flash(next ? 'Live voice/audio stream ENABLED.' : 'Live voice/audio stream MUTED on device.', 'info');
   };
 
   const flipCameraLive = () => {
@@ -456,38 +571,85 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
     });
   };
 
-  const handleStreamPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
-    if (!activeSession || (activeSession.session_type !== 'screen' && activeSession.session_type !== 'pc')) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    dragStartRef.current = {
-      nx: (e.clientX - rect.left) / rect.width,
-      ny: (e.clientY - rect.top) / rect.height,
-      time: Date.now(),
-    };
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
   };
 
-  const handleStreamPointerUp = (e: React.PointerEvent<HTMLImageElement>) => {
+  const handleStreamPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activeSession || (activeSession.session_type !== 'screen' && activeSession.session_type !== 'pc')) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    dragStartRef.current = { nx, ny, time: Date.now() };
+    longPressFiredRef.current = false;
+    clearLongPressTimer();
+
+    if (activeSession.session_type === 'pc') {
+      if (e.button !== 2) {
+        sendRemoteInput({ action: 'mousedown', button: 'left', norm_x: Number(nx.toFixed(4)), norm_y: Number(ny.toFixed(4)) });
+      }
+    } else {
+      // Android real-time long-press detection (>550ms hold without drag)
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressFiredRef.current = true;
+        sendRemoteInput({ action: 'longpress', norm_x: Number(nx.toFixed(4)), norm_y: Number(ny.toFixed(4)), duration_ms: 650 });
+      }, 550);
+    }
+  };
+
+  const handleStreamPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activeSession || (activeSession.session_type !== 'screen' && activeSession.session_type !== 'pc')) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    if (dragStartRef.current) {
+      const dist = Math.hypot(nx - dragStartRef.current.nx, ny - dragStartRef.current.ny);
+      if (dist > 0.025) clearLongPressTimer();
+    }
+    if (activeSession.session_type === 'pc') {
+      const now = Date.now();
+      if (now - lastMoveSentRef.current >= 45) {
+        lastMoveSentRef.current = now;
+        sendRemoteInput({ action: 'move', norm_x: Number(nx.toFixed(4)), norm_y: Number(ny.toFixed(4)) });
+      }
+    }
+  };
+
+  const handleStreamPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    clearLongPressTimer();
     const start = dragStartRef.current;
     dragStartRef.current = null;
     if (!start || !activeSession || (activeSession.session_type !== 'screen' && activeSession.session_type !== 'pc')) return;
     if (e.button === 2) return; // handled by contextmenu right-click
     const rect = e.currentTarget.getBoundingClientRect();
-    const nx2 = (e.clientX - rect.left) / rect.width;
-    const ny2 = (e.clientY - rect.top) / rect.height;
+    const nx2 = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny2 = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     const dist = Math.hypot(nx2 - start.nx, ny2 - start.ny);
-    if (dist > 0.04) {
+
+    if (activeSession.session_type === 'pc') {
+      sendRemoteInput({ action: 'mouseup', button: 'left', norm_x: Number(nx2.toFixed(4)), norm_y: Number(ny2.toFixed(4)) });
+      return;
+    }
+    if (longPressFiredRef.current) {
+      longPressFiredRef.current = false;
+      return;
+    }
+    if (dist > 0.03) {
       sendRemoteInput({
         action: 'swipe',
         x1: Number(start.nx.toFixed(4)),
         y1: Number(start.ny.toFixed(4)),
         x2: Number(nx2.toFixed(4)),
         y2: Number(ny2.toFixed(4)),
-        duration_ms: Math.min(800, Math.max(120, Date.now() - start.time)),
+        duration_ms: Math.min(750, Math.max(100, Date.now() - start.time)),
       });
     } else {
       sendRemoteInput({
-        action: activeSession.session_type === 'pc' ? 'click' : 'tap',
-        button: 'left',
+        action: 'tap',
         norm_x: Number(nx2.toFixed(4)),
         norm_y: Number(ny2.toFixed(4)),
       });
@@ -517,9 +679,12 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
 
   const ramPct = latest && latest.ram_total_mb > 0 ? Math.round((latest.ram_used_mb / latest.ram_total_mb) * 100) : 0;
   const storagePct = latest && latest.storage_total_mb > 0 ? Math.round((latest.storage_used_mb / latest.storage_total_mb) * 100) : 0;
-  const canUseRoot =
-    (currentUser.role === 'admin' || currentUser.role === 'super_admin') &&
-    (device.root_status === 'rooted' || device.root_status === 'su_available' || device.root_status === 'su_available_not_granted');
+  const isRootedDevice =
+    device.root_status === 'rooted' ||
+    device.root_status === 'su_available' ||
+    device.root_status === 'su_available_not_granted';
+  const canUseRoot = (currentUser.role === 'admin' || currentUser.role === 'super_admin') && isRootedDevice;
+  const activeSessions = sessions.filter((s) => s.status === 'active' || s.status === 'pending_consent');
 
   const noticeClass =
     noticeTone === 'ok'
@@ -567,6 +732,16 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               )}
               {device.lost_mode && (
                 <span className="px-2 py-0.5 text-xs rounded-full bg-red-500/20 text-red-400 font-semibold animate-pulse">LOST MODE</span>
+              )}
+              {activeSessions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTab('remote')}
+                  className="px-2.5 py-0.5 text-xs rounded-full bg-rose-500/20 border border-rose-500/50 text-rose-300 font-semibold flex items-center gap-1.5 hover:bg-rose-500/30"
+                >
+                  <span className="w-2 h-2 rounded-full bg-rose-400 animate-ping" />
+                  LIVE STREAM ({activeSessions.length}: {activeSessions.map((s) => s.session_type.toUpperCase()).join(', ')})
+                </button>
               )}
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -747,183 +922,340 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
 
       {/* TAB 3: LIVE SCREEN / CAMERA / AUDIO / RUSTDESK-STYLE REMOTE DESKTOP */}
       {tab === 'remote' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-            <h3 className="text-sm font-semibold">Live Remote Media & Control</h3>
-            <p className="text-xs text-slate-400">
-              {device.platform === 'android'
-                ? 'Live screen (root unattended or MediaProjection), front/rear camera, and live microphone audio. Tap/drag screen or use quick keys.'
-                : 'RustDesk-style Remote Desktop: Left/Right/Double click, mouse wheel scroll, drag, and live keyboard capture.'}
-            </p>
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="text-[11px] text-slate-400">Resolution</label>
-                <select value={resolution} onChange={(e) => setResolution(e.target.value)} className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs">
-                  <option value="480p">480p</option>
-                  <option value="720p">720p</option>
-                  <option value="1080p">1080p</option>
-                </select>
+        <div className="space-y-4">
+          {/* Active Streams Registry Banner — Prevents hidden/ghost unattended streams */}
+          {activeSessions.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/40 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="space-y-1">
+                <div className="font-semibold text-rose-300 flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                  Active Media Stream Monitor ({activeSessions.length} running on this device)
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {activeSessions.map((s) => (
+                    <div key={s.id} className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/90 border border-rose-500/30 text-slate-200">
+                      <span className="font-mono uppercase text-rose-300 font-bold">{s.session_type}</span>
+                      <span className="text-slate-400">({s.status})</span>
+                      <span className="text-slate-500">by {s.initiated_by}</span>
+                      {activeSession?.id !== s.id && (
+                        <button
+                          type="button"
+                          onClick={() => requestSession(s.session_type, {}, true)}
+                          className="px-1.5 py-0.5 rounded bg-sky-600/30 text-sky-300 hover:bg-sky-600/50"
+                        >
+                          Attach
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => endSessionById(s.id)}
+                        className="px-1.5 py-0.5 rounded bg-red-600/30 text-red-300 hover:bg-red-600/50"
+                      >
+                        End
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <div>
-                <label className="text-[11px] text-slate-400">FPS</label>
-                <select value={fps} onChange={(e) => setFps(Number(e.target.value))} className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs">
-                  <option value={2}>2 FPS</option>
-                  <option value={5}>5 FPS</option>
-                  <option value={10}>10 FPS</option>
-                  <option value={15}>15 FPS</option>
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] text-slate-400">Camera</label>
-                <select value={cameraLens} onChange={(e) => setCameraLens(e.target.value as 'back' | 'front')} className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs">
-                  <option value="back">Rear</option>
-                  <option value="front">Front</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button disabled={busyAction !== null} onClick={() => requestSession(device.platform === 'android' ? 'screen' : 'pc')} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium">
-                <Monitor className="w-4 h-4" /> {device.platform === 'android' ? 'Live Screen' : 'Remote Desktop'}
-              </button>
-              <button disabled={busyAction !== null} onClick={() => requestSession('camera')} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium">
-                <Camera className="w-4 h-4" /> Live Camera
-              </button>
-              <button disabled={busyAction !== null} onClick={() => requestSession('audio')} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">
-                <Mic className="w-4 h-4" /> Live Audio
-              </button>
-              {activeSession ? (
-                <button disabled={busyAction !== null} onClick={endSession} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-medium">
-                  End Session
-                </button>
-              ) : (
-                <button type="button" onClick={flipCameraLive} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-slate-200 dark:bg-slate-800 text-xs font-medium">
-                  <RotateCw className="w-3.5 h-3.5" /> Lens: {cameraLens}
-                </button>
-              )}
-            </div>
-
-            {activeSession?.session_type === 'camera' && (
-              <button type="button" onClick={flipCameraLive} className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-xs font-medium">
-                <RotateCw className="w-3.5 h-3.5" /> Flip Live Camera ({cameraLens === 'back' ? 'Switch to Front' : 'Switch to Rear'})
-              </button>
-            )}
-
-            {activeSession?.session_type === 'pc' && (
               <button
                 type="button"
-                onClick={() => setCaptureKeyboard((k) => !k)}
-                className={`w-full flex items-center justify-center gap-1.5 py-2 rounded-lg border text-xs font-medium ${captureKeyboard ? 'bg-amber-600 border-amber-400 text-white' : 'bg-slate-800 border-slate-700 text-slate-300'}`}
+                disabled={busyAction !== null}
+                onClick={endAllSessions}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-semibold shrink-0"
               >
-                <Keyboard className="w-3.5 h-3.5" /> {captureKeyboard ? 'Keyboard Capture ON (Typing goes to PC)' : 'Enable Live Keyboard Capture'}
+                <StopCircle className="w-4 h-4" /> Terminate All Streams
               </button>
-            )}
+            </div>
+          )}
 
-            {(activeSession?.session_type === 'audio' || audioChunks > 0) && (
-              <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/30 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-emerald-300 flex items-center gap-1.5"><Mic className="w-3.5 h-3.5 animate-pulse" /> Live Audio ({audioChunks} pkts)</span>
-                  <button onClick={() => setAudioMuted((m) => !m)} className="p-1.5 rounded bg-slate-800 text-slate-200">
-                    {audioMuted ? <VolumeX className="w-3.5 h-3.5 text-red-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold">Live Multimedia & Remote Control</h3>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${isRootedDevice || device.platform !== 'android' ? 'bg-amber-500/15 text-amber-300' : 'bg-sky-500/15 text-sky-300'}`}>
+                  {device.platform !== 'android'
+                    ? 'Desktop Agent'
+                    : isRootedDevice
+                      ? 'Root Unattended Ready'
+                      : 'Standard (Unrooted)'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                {device.platform === 'android'
+                  ? isRootedDevice
+                    ? 'Persistent root capture (zero su toast spam), full live gestures (tap, long-press, swipe, scroll), keyboard + F1-F12, and optional live audio.'
+                    : 'All-Phones mode: Camera & Audio stream immediately; Live Screen uses Android MediaProjection consent + Accessibility Service for touch.'
+                  : 'RustDesk-grade Remote Desktop: real-time cursor, drag-and-drop, right/double click, wheel scroll, full keyboard & F1-F12 combos.'}
+              </p>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-[11px] text-slate-400">Resolution</label>
+                  <select value={resolution} onChange={(e) => setResolution(e.target.value)} className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs">
+                    <option value="480p">480p</option>
+                    <option value="720p">720p</option>
+                    <option value="1080p">1080p</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400">FPS</label>
+                  <select value={fps} onChange={(e) => setFps(Number(e.target.value))} className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs">
+                    <option value={2}>2 FPS</option>
+                    <option value={5}>5 FPS</option>
+                    <option value={10}>10 FPS</option>
+                    <option value={15}>15 FPS</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400">Camera</label>
+                  <select value={cameraLens} onChange={(e) => setCameraLens(e.target.value as 'back' | 'front')} className="w-full mt-1 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs">
+                    <option value="back">Rear</option>
+                    <option value="front">Front</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Optional synchronized live voice/audio toggle for Screen & Camera streams */}
+              <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs cursor-pointer">
+                <span className="flex items-center gap-2 font-medium">
+                  <Mic className={`w-3.5 h-3.5 ${withAudio ? 'text-emerald-400' : 'text-slate-500'}`} />
+                  Include Live Voice / Audio (Multimedia)
+                </span>
+                <input
+                  type="checkbox"
+                  checked={withAudio}
+                  onChange={(e) => setWithAudio(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button disabled={busyAction !== null} onClick={() => requestSession(device.platform === 'android' ? 'screen' : 'pc')} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium">
+                  <Monitor className="w-4 h-4" /> {device.platform === 'android' ? 'Live Screen' : 'Remote Desktop'}
+                </button>
+                <button disabled={busyAction !== null} onClick={() => requestSession('camera')} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium">
+                  <Camera className="w-4 h-4" /> Live Camera
+                </button>
+                <button disabled={busyAction !== null} onClick={() => requestSession('audio')} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">
+                  <Mic className="w-4 h-4" /> Audio Only
+                </button>
+                {activeSessions.length > 0 ? (
+                  <button disabled={busyAction !== null} onClick={endAllSessions} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-medium">
+                    <StopCircle className="w-3.5 h-3.5" /> End All ({activeSessions.length})
                   </button>
-                </div>
-                <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
-                  <div className="h-full bg-emerald-400 transition-all duration-100" style={{ width: `${audioLevel}%` }} />
-                </div>
-              </div>
-            )}
-
-            <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
-              <div className="text-xs font-medium mb-2">Recent Sessions</div>
-              <div className="space-y-1.5 max-h-36 overflow-y-auto text-xs">
-                {sessions.slice(0, 8).map((s) => (
-                  <div key={s.id} className="flex justify-between text-slate-400">
-                    <span className="uppercase font-mono">{s.session_type}</span>
-                    <span>{s.status}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="lg:col-span-2 p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-col items-center justify-between min-h-[430px] gap-3">
-            <div className="w-full flex items-center justify-between text-[11px] text-slate-400">
-              <span>{activeSession ? `Session: ${activeSession.session_type.toUpperCase()} (${activeSession.status}) • Frames: ${frameCount}` : 'Standby — Ready'}</span>
-              {liveFrame && (
-                <a href={liveFrame} download={`aegis-${device.name}-${Date.now()}.jpg`} className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300">
-                  <Download className="w-3 h-3" /> Save Frame
-                </a>
-              )}
-            </div>
-
-            {liveFrame ? (
-              <img
-                src={liveFrame}
-                alt="Live Stream"
-                draggable={false}
-                onPointerDown={handleStreamPointerDown}
-                onPointerUp={handleStreamPointerUp}
-                onDoubleClick={(e) => {
-                  if (activeSession?.session_type !== 'pc') return;
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  sendRemoteInput({ action: 'dblclick', norm_x: Number(((e.clientX - rect.left) / rect.width).toFixed(4)), norm_y: Number(((e.clientY - rect.top) / rect.height).toFixed(4)) });
-                }}
-                onContextMenu={(e) => {
-                  if (activeSession?.session_type !== 'pc') return;
-                  e.preventDefault();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  sendRemoteInput({ action: 'click', button: 'right', norm_x: Number(((e.clientX - rect.left) / rect.width).toFixed(4)), norm_y: Number(((e.clientY - rect.top) / rect.height).toFixed(4)) });
-                }}
-                onWheel={(e) => {
-                  if (activeSession?.session_type !== 'pc') return;
-                  sendRemoteInput({ action: 'scroll', delta_y: e.deltaY > 0 ? -3 : 3 });
-                }}
-                className="max-h-[480px] rounded-lg border border-slate-700 cursor-crosshair select-none touch-none"
-              />
-            ) : (
-              <div className="text-center text-slate-500 space-y-2 my-auto py-12">
-                {activeSession?.session_type === 'audio' ? <Mic className="w-12 h-12 mx-auto text-emerald-400 animate-pulse" /> : <Monitor className="w-10 h-10 mx-auto opacity-40" />}
-                <div className="text-sm font-medium text-slate-300">
-                  {activeSession ? `${activeSession.session_type.toUpperCase()} Session: ${activeSession.status}` : 'No Active Media Session'}
-                </div>
-                <p className="text-xs max-w-sm">
-                  Start Live Screen, Camera, Audio, or Remote Desktop. For rooted Android devices, ensure TSL Aegis Client is granted Superuser in Magisk (or tap Approve on-device).
-                </p>
-              </div>
-            )}
-
-            {(activeSession?.session_type === 'screen' || activeSession?.session_type === 'pc') && (
-              <div className="w-full space-y-2 pt-2 border-t border-slate-800">
-                {device.platform === 'android' ? (
-                  <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
-                    <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 4 })} className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"><ChevronLeft className="w-3.5 h-3.5" /> Back</button>
-                    <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 3 })} className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"><Home className="w-3.5 h-3.5" /> Home</button>
-                    <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 187 })} className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"><Square className="w-3 h-3" /> Recents</button>
-                    <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 224 })} className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300"><Power className="w-3.5 h-3.5" /> Wake</button>
-                    <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 25 })} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">Vol-</button>
-                    <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 24 })} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">Vol+</button>
-                  </div>
                 ) : (
-                  <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
-                    {['Return', 'BackSpace', 'Tab', 'Escape', 'Super_L'].map((k) => (
-                      <button key={k} onClick={() => sendRemoteInput({ action: 'key', key: k })} className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-mono text-slate-200">{k}</button>
-                    ))}
+                  <button type="button" onClick={flipCameraLive} className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-slate-200 dark:bg-slate-800 text-xs font-medium">
+                    <RotateCw className="w-3.5 h-3.5" /> Lens: {cameraLens}
+                  </button>
+                )}
+              </div>
+
+              {/* Live mid-stream multimedia controls */}
+              {activeSession && (activeSession.session_type === 'screen' || activeSession.session_type === 'camera') && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={toggleLiveAudio}
+                    className={`flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg border text-xs font-medium ${
+                      streamAudioOn
+                        ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {streamAudioOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+                    {streamAudioOn ? 'Voice Capture: ON' : 'Voice Capture: OFF'}
+                  </button>
+                  {activeSession.session_type === 'camera' && (
+                    <button type="button" onClick={flipCameraLive} className="flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-xs font-medium">
+                      <RotateCw className="w-3.5 h-3.5" /> Flip ({cameraLens === 'back' ? 'Front' : 'Rear'})
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {(activeSession?.session_type === 'screen' || activeSession?.session_type === 'pc') && (
+                <button
+                  type="button"
+                  onClick={() => setCaptureKeyboard((k) => !k)}
+                  className={`w-full flex items-center justify-center gap-1.5 py-2 rounded-lg border text-xs font-medium ${captureKeyboard ? 'bg-amber-600 border-amber-400 text-white' : 'bg-slate-800 border-slate-700 text-slate-300'}`}
+                >
+                  <Keyboard className="w-3.5 h-3.5" /> {captureKeyboard ? 'Live Keyboard Capture ON (Keys -> Device)' : 'Enable Full Keyboard Capture (F1-F12 & Combos)'}
+                </button>
+              )}
+
+              {(activeSession?.session_type === 'audio' || (activeSession && streamAudioOn) || audioChunks > 0) && (
+                <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/30 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-emerald-300 flex items-center gap-1.5"><Mic className="w-3.5 h-3.5 animate-pulse" /> Live Audio ({audioChunks} pkts)</span>
+                    <button onClick={() => setAudioMuted((m) => !m)} className="p-1.5 rounded bg-slate-800 text-slate-200" title="Mute local speaker">
+                      {audioMuted ? <VolumeX className="w-3.5 h-3.5 text-red-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                    </button>
+                  </div>
+                  <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                    <div className="h-full bg-emerald-400 transition-all duration-100" style={{ width: `${audioLevel}%` }} />
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+                <div className="text-xs font-medium mb-2">Session History ({sessions.length})</div>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto text-xs">
+                  {sessions.slice(0, 10).map((s) => (
+                    <div key={s.id} className="flex items-center justify-between text-slate-400">
+                      <span className="uppercase font-mono">{s.session_type}</span>
+                      <span className={s.status === 'active' ? 'text-emerald-400 font-semibold' : s.status === 'pending_consent' ? 'text-amber-400' : 'text-slate-500'}>
+                        {s.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Flicker-Free Double-Buffered Canvas Stream & Interactive Control Deck */}
+            <div className="lg:col-span-2 p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-col items-center justify-between min-h-[460px] gap-3">
+              <div className="w-full flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span className="flex items-center gap-2">
+                  {activeSession ? (
+                    <>
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                      Session: <strong className="text-slate-200">{activeSession.session_type.toUpperCase()}</strong> ({activeSession.status})
+                      {streamAudioOn && <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono">+AUDIO</span>}
+                      • Frames: {frameCount}
+                    </>
+                  ) : 'Standby — Ready'}
+                </span>
+                {hasLiveFrame && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = latestFrameUrlRef.current;
+                      if (!url) return;
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `aegis-${device.name}-${Date.now()}.jpg`;
+                      a.click();
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300"
+                  >
+                    <Download className="w-3 h-3" /> Save Snapshot
+                  </button>
+                )}
+              </div>
+
+              <div className="relative w-full flex-1 flex items-center justify-center min-h-[320px]">
+                <canvas
+                  ref={streamCanvasRef}
+                  onPointerDown={handleStreamPointerDown}
+                  onPointerMove={handleStreamPointerMove}
+                  onPointerUp={handleStreamPointerUp}
+                  onDoubleClick={(e) => {
+                    if (activeSession?.session_type !== 'pc') return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    sendRemoteInput({
+                      action: 'dblclick',
+                      norm_x: Number(((e.clientX - rect.left) / rect.width).toFixed(4)),
+                      norm_y: Number(((e.clientY - rect.top) / rect.height).toFixed(4)),
+                    });
+                  }}
+                  onContextMenu={(e) => {
+                    if (!activeSession || (activeSession.session_type !== 'pc' && activeSession.session_type !== 'screen')) return;
+                    e.preventDefault();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const nx = Number(((e.clientX - rect.left) / rect.width).toFixed(4));
+                    const ny = Number(((e.clientY - rect.top) / rect.height).toFixed(4));
+                    if (activeSession.session_type === 'pc') {
+                      sendRemoteInput({ action: 'click', button: 'right', norm_x: nx, norm_y: ny });
+                    } else {
+                      sendRemoteInput({ action: 'longpress', norm_x: nx, norm_y: ny, duration_ms: 650 });
+                    }
+                  }}
+                  onWheel={(e) => {
+                    if (!activeSession || (activeSession.session_type !== 'pc' && activeSession.session_type !== 'screen')) return;
+                    sendRemoteInput({ action: 'scroll', delta_y: e.deltaY > 0 ? -3 : 3 });
+                  }}
+                  className={`${hasLiveFrame ? 'block' : 'hidden'} max-h-[500px] max-w-full rounded-lg border border-slate-700 cursor-crosshair select-none touch-none`}
+                />
+                {!hasLiveFrame && (
+                  <div className="text-center text-slate-500 space-y-2 py-12">
+                    {activeSession?.session_type === 'audio' ? <Mic className="w-12 h-12 mx-auto text-emerald-400 animate-pulse" /> : <Monitor className="w-10 h-10 mx-auto opacity-40" />}
+                    <div className="text-sm font-medium text-slate-300">
+                      {activeSession ? `${activeSession.session_type.toUpperCase()} Session: ${activeSession.status}` : 'No Active Media Session'}
+                    </div>
+                    <p className="text-xs max-w-sm mx-auto">
+                      Click <strong>{device.platform === 'android' ? 'Live Screen' : 'Remote Desktop'}</strong>, <strong>Live Camera</strong>, or <strong>Audio Only</strong>. Toggle <em>Include Live Voice</em> for synchronized multimedia streaming.
+                    </p>
                   </div>
                 )}
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!remoteText.trim()) return;
-                    sendRemoteInput({ action: 'text', text: remoteText });
-                    setRemoteText('');
-                  }}
-                  className="flex gap-2"
-                >
-                  <input value={remoteText} onChange={(e) => setRemoteText(e.target.value)} placeholder="Type text to inject remotely..." className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100" />
-                  <button type="submit" className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium">Send Text</button>
-                </form>
               </div>
-            )}
+
+              {(activeSession?.session_type === 'screen' || activeSession?.session_type === 'pc') && (
+                <div className="w-full space-y-2 pt-2 border-t border-slate-800">
+                  {device.platform === 'android' ? (
+                    <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
+                      <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 4 })} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"><ChevronLeft className="w-3.5 h-3.5" /> Back</button>
+                      <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 3 })} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"><Home className="w-3.5 h-3.5" /> Home</button>
+                      <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 187 })} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"><Square className="w-3 h-3" /> Recents</button>
+                      <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 224 })} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300"><Power className="w-3.5 h-3.5" /> Wake</button>
+                      <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 25 })} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">Vol-</button>
+                      <button onClick={() => sendRemoteInput({ action: 'keyevent', keycode: 24 })} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">Vol+</button>
+                      <button onClick={() => sendRemoteInput({ action: 'key', key: 'Enter' })} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 font-mono text-slate-200">Enter</button>
+                      <button onClick={() => sendRemoteInput({ action: 'key', key: 'Backspace' })} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 font-mono text-slate-200">Bksp</button>
+                      <button onClick={() => sendRemoteInput({ action: 'key', key: 'c', ctrl: true })} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 font-mono text-sky-300">Ctrl+C</button>
+                      <button onClick={() => sendRemoteInput({ action: 'key', key: 'v', ctrl: true })} className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 font-mono text-sky-300">Ctrl+V</button>
+                      <button onClick={() => setShowFnKeys((v) => !v)} className="px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-amber-300">F1-F12</button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
+                      {[
+                        { label: 'Enter', payload: { action: 'key', key: 'Enter' } },
+                        { label: 'Bksp', payload: { action: 'key', key: 'Backspace' } },
+                        { label: 'Tab', payload: { action: 'key', key: 'Tab' } },
+                        { label: 'Esc', payload: { action: 'key', key: 'Escape' } },
+                        { label: 'Del', payload: { action: 'key', key: 'Delete' } },
+                        { label: 'Super/Win', payload: { action: 'key', key: 'Meta' } },
+                        { label: 'Ctrl+C', payload: { action: 'key', key: 'c', ctrl: true } },
+                        { label: 'Ctrl+V', payload: { action: 'key', key: 'v', ctrl: true } },
+                        { label: 'Ctrl+A', payload: { action: 'key', key: 'a', ctrl: true } },
+                        { label: 'Ctrl+Z', payload: { action: 'key', key: 'z', ctrl: true } },
+                        { label: 'Alt+Tab', payload: { action: 'key', key: 'Tab', alt: true } },
+                        { label: 'Alt+F4', payload: { action: 'key', key: 'F4', alt: true } },
+                      ].map((btn) => (
+                        <button key={btn.label} onClick={() => sendRemoteInput(btn.payload)} className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 font-mono text-slate-200">{btn.label}</button>
+                      ))}
+                      <button onClick={() => setShowFnKeys((v) => !v)} className="px-2 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-amber-300">F1-F12</button>
+                    </div>
+                  )}
+
+                  {showFnKeys && (
+                    <div className="flex flex-wrap items-center justify-center gap-1 text-[11px] pt-1">
+                      {['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].map((fk) => (
+                        <button
+                          key={fk}
+                          onClick={() => sendRemoteInput({ action: 'key', key: fk })}
+                          className="px-2 py-1 rounded bg-slate-900 hover:bg-sky-700 border border-slate-700 font-mono text-slate-200"
+                        >
+                          {fk.replace('Arrow', '')}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!remoteText.trim()) return;
+                      sendRemoteInput({ action: 'text', text: remoteText });
+                      setRemoteText('');
+                    }}
+                    className="flex gap-2"
+                  >
+                    <input value={remoteText} onChange={(e) => setRemoteText(e.target.value)} placeholder="Type text to inject remotely..." className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100" />
+                    <button type="submit" className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium">Send Text</button>
+                  </form>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1000,11 +1332,11 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               </div>
             </div>
 
-            {/* Dialer, Call Logs & Contacts */}
+            {/* Dialer, Call Audio Controls, DTMF, Call Logs & Contacts */}
             <div className="space-y-4">
               <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold flex items-center gap-2"><Phone className="w-4 h-4 text-emerald-400" /> Live Dialer & Call Logs</h3>
+                  <h3 className="text-sm font-semibold flex items-center gap-2"><Phone className="w-4 h-4 text-emerald-400" /> Live Call Controls (Uplink / Downlink)</h3>
                   <button disabled={busyAction !== null} onClick={() => dispatchCommand('Load Call Logs', 'call_logs', { limit: 60 }, false, true)} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium">
                     Fetch Calls
                   </button>
@@ -1013,14 +1345,93 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (!dialNumber.trim()) return;
-                    dispatchCommand('Place Call', 'call_place', { number: dialNumber.trim() });
+                    dispatchCommand('Place Call', 'call_place', { number: dialNumber.trim(), speakerphone: dialSpeaker });
                   }}
-                  className="flex gap-2"
+                  className="space-y-2"
                 >
-                  <input value={dialNumber} onChange={(e) => setDialNumber(e.target.value)} placeholder="Number to dial remotely..." className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
-                  <button type="submit" disabled={busyAction !== null} className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium flex items-center gap-1"><Phone className="w-3.5 h-3.5" /> Call</button>
+                  <div className="flex gap-2">
+                    <input value={dialNumber} onChange={(e) => setDialNumber(e.target.value)} placeholder="Number to dial remotely..." className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+                    <button type="submit" disabled={busyAction !== null} className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-medium flex items-center gap-1"><Phone className="w-3.5 h-3.5" /> Dial</button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                      <input type="checkbox" checked={dialSpeaker} onChange={(e) => setDialSpeaker(e.target.checked)} className="accent-emerald-500" />
+                      Auto-Speakerphone
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => dispatchCommand('Answer Call', 'call_answer')}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/30 font-medium"
+                    >
+                      <PhoneIncoming className="w-3.5 h-3.5" /> Answer
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => dispatchCommand('Terminate Call', 'call_end')}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded bg-red-600/20 border border-red-500/40 text-red-300 hover:bg-red-600/30 font-medium"
+                    >
+                      <PhoneOff className="w-3.5 h-3.5" /> End / Hangup
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => {
+                        const next = !callSpeakerOn;
+                        setCallSpeakerOn(next);
+                        dispatchCommand('Speakerphone', 'call_audio_control', { speakerphone: next }, false, true);
+                      }}
+                      className={`flex items-center gap-1 px-2.5 py-1 rounded border font-medium ${callSpeakerOn ? 'bg-sky-600/25 border-sky-500/50 text-sky-300' : 'bg-slate-800 border-slate-700 text-slate-300'}`}
+                    >
+                      <Volume2 className="w-3.5 h-3.5" /> Speaker: {callSpeakerOn ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => {
+                        const next = !callMicMuted;
+                        setCallMicMuted(next);
+                        dispatchCommand('Uplink Mic Mute', 'call_audio_control', { mic_muted: next }, false, true);
+                      }}
+                      className={`flex items-center gap-1 px-2.5 py-1 rounded border font-medium ${callMicMuted ? 'bg-amber-600/25 border-amber-500/50 text-amber-300' : 'bg-slate-800 border-slate-700 text-slate-300'}`}
+                    >
+                      {callMicMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />} Uplink Mic: {callMicMuted ? 'MUTED' : 'LIVE'}
+                    </button>
+                  </div>
                 </form>
-                <div className="max-h-44 overflow-y-auto divide-y divide-slate-800">
+
+                {/* Downlink Volume & DTMF Keypad */}
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-800 space-y-2">
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-slate-400 shrink-0">Downlink Call Vol ({callVolumePct}%)</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={callVolumePct}
+                      onChange={(e) => setCallVolumePct(Number(e.target.value))}
+                      onMouseUp={() => dispatchCommand('Set Call Volume', 'call_audio_control', { volume_pct: callVolumePct }, false, true)}
+                      onTouchEnd={() => dispatchCommand('Set Call Volume', 'call_audio_control', { volume_pct: callVolumePct }, false, true)}
+                      className="flex-1 accent-sky-500"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-slate-500 mr-1">DTMF:</span>
+                    {['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'].map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => dispatchCommand(`DTMF ${d}`, 'call_dtmf', { digits: d })}
+                        className="w-7 h-7 rounded bg-slate-800 hover:bg-sky-600 text-slate-200 font-mono font-bold"
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="max-h-40 overflow-y-auto divide-y divide-slate-800">
                   {callLogs.map((c, i) => (
                     <div key={c.id || i} className="py-1.5 flex items-center justify-between">
                       <div>
@@ -1054,6 +1465,78 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
                   ))}
                   {filteredContacts.length === 0 && <div className="text-slate-500 py-3 text-center">Click <strong>Load Contacts</strong> to inspect contacts directory.</div>}
                 </div>
+              </div>
+            </div>
+          </div>
+
+          {/* VoIP / SIP Full Control Card */}
+          <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold flex items-center gap-2"><Globe className="w-4 h-4 text-indigo-400" /> VoIP / SIP Full Control (RFC 3261 Engine)</h3>
+                <p className="text-[11px] text-slate-400">Configure SIP trunk/PBX credentials (encrypted in Android Keystore), register with Digest MD5 auth, and place/terminate VoIP calls remotely.</p>
+              </div>
+              <div className="flex items-center gap-2">
+                {sipStatus && (
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${sipStatus.registered ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
+                    {sipStatus.registered ? `REGISTERED (${sipStatus.server || 'SIP'})` : sipStatus.status || 'STANDBY'}
+                  </span>
+                )}
+                <button type="button" disabled={busyAction !== null} onClick={() => dispatchCommand('SIP Status', 'sip_status', {}, false, true)} className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200">
+                  Check Status
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+              <input value={sipServer} onChange={(e) => setSipServer(e.target.value)} placeholder="SIP Server / PBX host" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+              <input type="number" value={sipPort} onChange={(e) => setSipPort(Number(e.target.value) || 5060)} placeholder="Port (5060)" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+              <input value={sipUsername} onChange={(e) => setSipUsername(e.target.value)} placeholder="SIP Username / Ext" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+              <input type="password" value={sipPassword} onChange={(e) => setSipPassword(e.target.value)} placeholder="SIP Password" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+              <input value={sipDisplayName} onChange={(e) => setSipDisplayName(e.target.value)} placeholder="Display Name" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busyAction !== null || !sipServer.trim() || !sipUsername.trim()}
+                onClick={() =>
+                  dispatchCommand(
+                    'Save SIP Profile',
+                    'sip_configure',
+                    { server: sipServer.trim(), port: sipPort, username: sipUsername.trim(), password: sipPassword, display_name: sipDisplayName.trim() },
+                    false,
+                    true
+                  )
+                }
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium"
+              >
+                Save SIP Profile
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => dispatchCommand('Register SIP', 'sip_register', {}, false, true)}
+                className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium"
+              >
+                Register SIP
+              </button>
+              <div className="flex-1 min-w-[220px] flex gap-2">
+                <input value={sipTarget} onChange={(e) => setSipTarget(e.target.value)} placeholder="SIP URI or extension to dial (e.g. 1002 or sip:bob@pbx.local)" className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+                <button
+                  type="button"
+                  disabled={busyAction !== null || !sipTarget.trim()}
+                  onClick={() => dispatchCommand('VoIP Dial', 'sip_dial', { target: sipTarget.trim() }, false, true)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium flex items-center gap-1"
+                >
+                  <Phone className="w-3.5 h-3.5" /> Dial VoIP
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => dispatchCommand('VoIP Hangup', 'sip_hangup', {}, false, true)}
+                  className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium flex items-center gap-1"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" /> Hangup
+                </button>
               </div>
             </div>
           </div>
@@ -1215,23 +1698,64 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
         </div>
       )}
 
-      {/* TAB 7: SYSTEM CONTROLS, DEVICE OWNER TOGGLE LOCKS & POLICY */}
+      {/* TAB 7: CAPABILITY-SEPARATED CONTROLS (ALL PHONES vs DEVICE OWNER vs ROOT-ONLY) */}
       {tab === 'protection' && (
         <div className="space-y-5">
-          {/* Device Owner Hardware & Toggle Lock Matrix */}
-          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+          {/* TIER 1: UNIVERSAL FEATURES (ALL DEVICES — ROOTED & UNROOTED) */}
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-sky-500/30 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold flex items-center gap-2"><Shield className="w-4 h-4 text-emerald-400" /> Device Owner Anti-Tamper Toggle Locks</h3>
-                <p className="text-xs text-slate-400">Lock system settings so an intruder cannot disable Location, Mobile Data, Wi-Fi, or toggle Airplane Mode / Factory Reset / Safe Boot.</p>
+                <h3 className="text-sm font-semibold flex items-center gap-2 text-sky-300">
+                  <ShieldCheck className="w-4 h-4" /> Universal Controls (All Phones & Desktops — No Root Needed)
+                </h3>
+                <p className="text-xs text-slate-400">Available on every enrolled Android device (rooted or unrooted) and desktop client.</p>
               </div>
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-300">ALL DEVICES</span>
+            </div>
+            <textarea rows={2} value={lostMessage} onChange={(e) => setLostMessage(e.target.value)} className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2.5 text-xs" />
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+              <button disabled={busyAction !== null} onClick={async () => { await apiFetch(`/api/v1/devices/${deviceId}/lock`, { method: 'POST' }); flash('Remote lock dispatched.', 'ok'); }} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"><Lock className="w-3.5 h-3.5" /> Remote Lock</button>
               <button
                 disabled={busyAction !== null}
-                onClick={() => dispatchCommand('Apply Toggle Locks', 'apply_toggle_locks', locks)}
-                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                onClick={async () => {
+                  await apiFetch(`/api/v1/devices/${deviceId}/lost-mode`, { method: 'POST', body: JSON.stringify({ enabled: !device.lost_mode, message: lostMessage, alarm: !device.lost_mode }) });
+                  flash(!device.lost_mode ? 'Lost Mode ACTIVATED.' : 'Lost Mode disabled.', 'ok');
+                  loadAll();
+                }}
+                className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-white text-xs font-medium ${device.lost_mode ? 'bg-emerald-600' : 'bg-red-600'}`}
               >
-                Apply Toggle Locks Now
+                <AlertTriangle className="w-3.5 h-3.5" /> {device.lost_mode ? 'Disable Lost Mode' : 'Activate Lost Mode'}
               </button>
+              <button disabled={busyAction !== null} onClick={() => dispatchCommand('Locate Device', 'force_locate', {}, false)} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"><MapPin className="w-3.5 h-3.5" /> Fetch Location</button>
+              <button disabled={busyAction !== null} onClick={() => dispatchCommand('Ring Recovery Alarm', 'ring_alarm', { duration_sec: 30 })} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium"><BellRing className="w-3.5 h-3.5" /> Ring Alarm</button>
+              <button disabled={busyAction !== null} onClick={() => dispatchCommand('Stop Alarm', 'stop_alarm')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-medium"><BellOff className="w-3.5 h-3.5" /> Stop Alarm</button>
+              <button disabled={busyAction !== null} onClick={() => dispatchCommand('Sync Telemetry', 'sync_telemetry')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-medium"><Radio className="w-3.5 h-3.5" /> Force Sync Now</button>
+            </div>
+          </div>
+
+          {/* TIER 2: ENTERPRISE DEVICE OWNER MDM (ALL PHONES — NO ROOT REQUIRED) */}
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-500/30 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold flex items-center gap-2 text-emerald-300">
+                  <Shield className="w-4 h-4" /> Enterprise Device Owner MDM (All Phones — No Root Required)
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Hardware toggle locks, lockscreen banners, and silent runtime permission grants via Android Enterprise Device Owner.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold ${device.device_owner ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-400'}`}>
+                  {device.device_owner ? 'DEVICE OWNER ACTIVE' : 'NOT DEVICE OWNER'}
+                </span>
+                <button
+                  disabled={busyAction !== null || !device.device_owner}
+                  onClick={() => dispatchCommand('Apply Toggle Locks', 'apply_toggle_locks', locks)}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium"
+                >
+                  Apply Toggle Locks
+                </button>
+              </div>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5 text-xs">
               {[
@@ -1250,8 +1774,9 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
                   <button
                     key={item.key}
                     type="button"
+                    disabled={!device.device_owner}
                     onClick={() => setLocks((prev) => ({ ...prev, [item.key]: !prev[item.key] }))}
-                    className={`p-3 rounded-xl border text-left flex items-center justify-between gap-2 transition ${
+                    className={`p-3 rounded-xl border text-left flex items-center justify-between gap-2 transition disabled:opacity-45 ${
                       active
                         ? 'bg-emerald-500/10 border-emerald-500/50 text-emerald-300'
                         : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-400'
@@ -1263,39 +1788,41 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
                 );
               })}
             </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button disabled={busyAction !== null || !device.device_owner} onClick={() => dispatchCommand('Lock Screen Banner', 'set_lockscreen_msg', { message: lostMessage })} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium"><ShieldCheck className="w-3.5 h-3.5" /> Set Lockscreen Banner</button>
+              <button disabled={busyAction !== null || !device.device_owner} onClick={() => dispatchCommand('Grant All Permissions', 'grant_all_permissions')} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-cyan-300 text-xs font-medium"><Wrench className="w-3.5 h-3.5" /> Auto-Grant All Permissions</button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {/* Remote System Controls */}
-            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
-              <h3 className="text-sm font-semibold flex items-center gap-2"><Lock className="w-4 h-4 text-sky-400" /> Lost-Device & System Controls</h3>
-              <textarea rows={2} value={lostMessage} onChange={(e) => setLostMessage(e.target.value)} className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2.5 text-xs" />
-              <div className="grid grid-cols-2 gap-2">
-                <button disabled={busyAction !== null} onClick={async () => { await apiFetch(`/api/v1/devices/${deviceId}/lock`, { method: 'POST' }); flash('Remote lock dispatched.', 'ok'); }} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-sky-600 text-white text-xs font-medium"><Lock className="w-3.5 h-3.5" /> Remote Lock</button>
-                <button
-                  disabled={busyAction !== null}
-                  onClick={async () => {
-                    await apiFetch(`/api/v1/devices/${deviceId}/lost-mode`, { method: 'POST', body: JSON.stringify({ enabled: !device.lost_mode, message: lostMessage, alarm: !device.lost_mode }) });
-                    flash(!device.lost_mode ? 'Lost Mode ACTIVATED.' : 'Lost Mode disabled.', 'ok');
-                    loadAll();
-                  }}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-white text-xs font-medium ${device.lost_mode ? 'bg-emerald-600' : 'bg-red-600'}`}
-                >
-                  <AlertTriangle className="w-3.5 h-3.5" /> {device.lost_mode ? 'Disable Lost Mode' : 'Activate Lost Mode'}
-                </button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Enable GPS & Locate', 'force_locate', {}, device.root_status === 'rooted')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-medium"><MapPin className="w-3.5 h-3.5" /> Enable GPS & Locate</button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Lock Screen Banner', 'set_lockscreen_msg', { message: lostMessage })} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 text-white text-xs font-medium"><ShieldCheck className="w-3.5 h-3.5" /> Set Lockscreen Msg</button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Ring Recovery Alarm', 'ring_alarm', { duration_sec: 30 })} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-amber-600 text-white text-xs font-medium"><BellRing className="w-3.5 h-3.5" /> Ring Alarm</button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Stop Alarm', 'stop_alarm')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-700 text-white text-xs font-medium"><BellOff className="w-3.5 h-3.5" /> Stop Alarm</button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Enable Wi-Fi', 'toggle_wifi', { enabled: true }, device.root_status === 'rooted')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 text-sky-300 text-xs font-medium"><Wifi className="w-3.5 h-3.5" /> Force Wi-Fi ON</button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Enable Mobile Data', 'toggle_mobile_data', { enabled: true }, device.root_status === 'rooted')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 text-emerald-300 text-xs font-medium"><Signal className="w-3.5 h-3.5" /> Force Data ON</button>
-                <button disabled={busyAction !== null} onClick={() => dispatchCommand('Grant All Permissions', 'grant_all_permissions')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 text-cyan-300 text-xs font-medium"><Wrench className="w-3.5 h-3.5" /> Grant All Perms</button>
-                <button disabled={busyAction !== null} onClick={() => { if (confirm(`Reboot ${device.name}?`)) dispatchCommand('Reboot', 'reboot_device', {}, device.root_status === 'rooted'); }} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-red-900/80 text-red-100 text-xs font-medium"><Power className="w-3.5 h-3.5" /> Reboot Device</button>
+          {/* TIER 3: ROOT-ENHANCED CONTROLS (ROOTED PHONES ONLY) */}
+          {device.platform === 'android' && (
+            <div className={`p-5 rounded-xl bg-white dark:bg-slate-900 border space-y-4 ${isRootedDevice ? 'border-amber-500/40' : 'border-slate-800 opacity-75'}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold flex items-center gap-2 text-amber-300">
+                    <Terminal className="w-4 h-4" /> Root-Enhanced Controls (Rooted Android Phones Only)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {isRootedDevice
+                      ? 'Persistent root shell active: hardware radio overrides, forced GPS enable, unattended screen capture, and remote reboot.'
+                      : 'This Android device is UNROOTED. Root-only controls are safely disabled — use Universal and Device Owner controls above.'}
+                  </p>
+                </div>
+                <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold ${isRootedDevice ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-500'}`}>
+                  {isRootedDevice ? `ROOT ONLY (${device.root_status.toUpperCase()})` : 'ROOT REQUIRED — DISABLED'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                <button disabled={busyAction !== null || !isRootedDevice} onClick={() => dispatchCommand('Force GPS ON & Locate', 'force_locate', {}, true)} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-amber-600/20 border border-amber-500/40 hover:bg-amber-600/30 disabled:opacity-35 text-amber-200 text-xs font-medium"><MapPin className="w-3.5 h-3.5" /> Force GPS ON (Root)</button>
+                <button disabled={busyAction !== null || !isRootedDevice} onClick={() => dispatchCommand('Force Wi-Fi ON', 'toggle_wifi', { enabled: true }, true)} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-sky-300 text-xs font-medium"><Wifi className="w-3.5 h-3.5" /> Force Wi-Fi ON</button>
+                <button disabled={busyAction !== null || !isRootedDevice} onClick={() => dispatchCommand('Force Mobile Data ON', 'toggle_mobile_data', { enabled: true }, true)} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-emerald-300 text-xs font-medium"><Signal className="w-3.5 h-3.5" /> Force Mobile Data ON</button>
+                <button disabled={busyAction !== null || !isRootedDevice} onClick={() => { if (confirm(`Reboot ${device.name}?`)) dispatchCommand('Root Reboot', 'reboot_device', {}, true); }} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-red-900/80 hover:bg-red-800 disabled:opacity-35 text-red-100 text-xs font-medium"><Power className="w-3.5 h-3.5" /> Root Reboot</button>
               </div>
             </div>
+          )}
 
-            {/* Sync Policy & Device-Owner-Safe Lifecycle */}
-            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+          {/* Sync Policy & Device-Owner-Safe Lifecycle */}
+          <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
               <h3 className="text-sm font-semibold flex items-center gap-2"><ShieldAlert className="w-4 h-4 text-amber-400" /> Unrestricted Sync Policy & Credential Safety</h3>
               <div className="flex flex-wrap gap-1.5">
                 {[
@@ -1380,7 +1907,6 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
                   )}
                 </div>
               </div>
-            </div>
           </div>
         </div>
       )}

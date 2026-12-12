@@ -12,8 +12,9 @@ TSL Aegis is a production-grade, self-hosted device security, real-time telemetr
 | :--- | :--- | :--- | :--- |
 | **Self-Hosted Management Server** | `server/` | Go 1.22, SQLite (WAL), WebSockets, `go:embed` | Single static `linux/amd64` & `linux/arm64` binary serving REST API, real-time WS hub, auth/MFA/RBAC, hash-chained audit logs, backups, and the embedded Web Portal |
 | **Web Management Portal** | `web/` | React 18, TypeScript, Tailwind CSS, Leaflet, Recharts | Responsive dark/light fleet dashboard, interactive maps & geofences, live telemetry charts, consented remote assistance viewer, authenticated shell, SMTP & user management |
-| **Desktop Controller & VPS Deployer** | `desktop/` | Electron, TypeScript, `ssh2`, Vitest | Cross-platform desktop app (Linux, Windows, macOS) embedding the server binaries and a manifest-tracked SSH VPS Deployment & Safe-Uninstall engine with strict Nginx/Certbot isolation |
-| **Android Device Client** | `android-client/` | Native Kotlin (`minSdk 26`, `targetSdk 35`) | Transparent, consent-first device management client supporting non-root devices, Android Enterprise Device Owner anti-tampering, and explicitly authorized root diagnostics |
+| **Desktop Controller & VPS Deployer** | `desktop/` | Electron, TypeScript, `ssh2`, Vitest | Cross-platform desktop admin app (Linux, Windows, macOS) embedding the server binaries and a manifest-tracked SSH VPS Deployment & Safe-Uninstall engine with strict Nginx/Certbot isolation |
+| **Desktop Device Client (GUI)** | `desktop-client/` | Electron, TypeScript, WebSockets, `desktopCapturer` | Dedicated GUI desktop client app (Linux `.AppImage`/`.deb`, Windows `.exe`, macOS `.dmg`) with System Tray operation, Sci-Fi HUD, live telemetry, and RustDesk-grade remote desktop control |
+| **Android Device Client** | `android-client/` | Native Kotlin (`minSdk 26`, `targetSdk 35`) | Transparent, consent-first device management client supporting non-root devices, Android Enterprise Device Owner anti-tampering, persistent root shell, multimedia streaming, and telephony/VoIP-SIP controls |
 | **Mobile Administration App** | `android-admin/` | Native Kotlin (`minSdk 26`, `targetSdk 35`) | Separate mobile controller APK (`site.tslweb.aegis.admin`) for fleet monitoring and remote management without a computer |
 | **Cross-Platform PC Agent** | `pc-agent/` | Go 1.22 (Linux, Windows, macOS) | Lightweight desktop companion bringing PCs into the same TSL Aegis fleet |
 
@@ -47,10 +48,12 @@ TSL Aegis is a production-grade, self-hosted device security, real-time telemetr
      adb shell dpm set-device-owner site.tslweb.aegis.client/.admin.AegisDeviceAdminReceiver
      ```
 3. **Linux / Windows / macOS PC**:
-   ```bash
-   ./tsl-aegis-pc-agent enroll --server https://your-server --token AEGIS-XXXX-XXXX-XXXX
-   ./tsl-aegis-pc-agent run
-   ```
+   - **GUI Desktop Client**: Download `tsl-aegis-client-*.AppImage` / `.deb` (Linux), `.exe` (Windows), or `.dmg` (macOS) from [GitHub Releases](https://github.com/TheHackitect/tsl-aegis/releases), open the **Server** tab, and enter your server URL + enrollment token.
+   - **Headless CLI PC Agent**:
+     ```bash
+     ./tsl-aegis-pc-agent enroll --server https://your-server --token AEGIS-XXXX-XXXX-XXXX
+     ./tsl-aegis-pc-agent run
+     ```
 4. **Mobile Admin**: Install `tsl-aegis-admin-v1.0.0.apk` on your personal phone/tablet to monitor and manage your fleet anywhere.
 
 ---

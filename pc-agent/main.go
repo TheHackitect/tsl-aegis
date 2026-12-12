@@ -28,7 +28,14 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const AppVersion = "1.3.0"
+const AppVersion = "1.4.0"
+
+var (
+	netStatsMu     sync.Mutex
+	lastNetRxBytes uint64
+	lastNetTxBytes uint64
+	lastNetTime    time.Time
+)
 
 type AgentConfig struct {
 	ServerURL    string `json:"server_url"`
@@ -122,16 +129,80 @@ func collectTelemetry() map[string]any {
 		}
 	}
 
+	var rxKbps, txKbps, rxTotalMB, txTotalMB float64
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile("/proc/net/dev"); err == nil {
+			var rxSum, txSum uint64
+			for _, line := range strings.Split(string(raw), "\n") {
+				if !strings.Contains(line, ":") {
+					continue
+				}
+				parts := strings.SplitN(line, ":", 2)
+				iface := strings.TrimSpace(parts[0])
+				if iface == "lo" {
+					continue
+				}
+				fields := strings.Fields(parts[1])
+				if len(fields) >= 9 {
+					rx, _ := strconv.ParseUint(fields[0], 10, 64)
+					tx, _ := strconv.ParseUint(fields[8], 10, 64)
+					rxSum += rx
+					txSum += tx
+				}
+			}
+			now := time.Now()
+			netStatsMu.Lock()
+			if !lastNetTime.IsZero() && rxSum >= lastNetRxBytes && txSum >= lastNetTxBytes {
+				dt := now.Sub(lastNetTime).Seconds()
+				if dt > 0.2 {
+					rxKbps = float64(rxSum-lastNetRxBytes) / 1024.0 / dt
+					txKbps = float64(txSum-lastNetTxBytes) / 1024.0 / dt
+				}
+			}
+			lastNetRxBytes = rxSum
+			lastNetTxBytes = txSum
+			lastNetTime = now
+			netStatsMu.Unlock()
+			rxTotalMB = float64(rxSum) / (1024.0 * 1024.0)
+			txTotalMB = float64(txSum) / (1024.0 * 1024.0)
+		}
+	}
+
+	var cpuPct float64
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
+			fields := strings.Fields(string(raw))
+			if len(fields) > 0 {
+				if load1, err := strconv.ParseFloat(fields[0], 64); err == nil {
+					cpuPct = (load1 / float64(runtime.NumCPU())) * 100.0
+					if cpuPct > 100 {
+						cpuPct = 100
+					}
+				}
+			}
+		}
+	}
+
+	extraBytes, _ := json.Marshal(map[string]any{
+		"net_rx_kbps":             rxKbps,
+		"net_tx_kbps":             txKbps,
+		"net_rx_total_mb":         rxTotalMB,
+		"net_tx_total_mb":         txTotalMB,
+		"unattended_owner_access": true,
+	})
+
 	return map[string]any{
-		"battery_pct":   batteryPct,
-		"charging":      charging,
+		"battery_pct":    batteryPct,
+		"charging":       charging,
 		"battery_health": "good",
-		"ram_used_mb":   memUsedMB,
-		"ram_total_mb":  memTotalMB,
-		"network_type":  "ETHERNET/WIFI",
-		"os_version":    runtime.GOOS + " " + runtime.GOARCH,
-		"root_status":   detectPrivilege(),
-		"app_version":   AppVersion,
+		"ram_used_mb":    memUsedMB,
+		"ram_total_mb":   memTotalMB,
+		"cpu_pct":        cpuPct,
+		"network_type":   "ETHERNET/WIFI",
+		"extra_json":     string(extraBytes),
+		"os_version":     runtime.GOOS + " " + runtime.GOARCH,
+		"root_status":    detectPrivilege(),
+		"app_version":    AppVersion,
 	}
 }
 
@@ -353,8 +424,8 @@ func runWSLoop(cfg *AgentConfig) {
 				}
 				_ = json.Unmarshal([]byte(rs.ConfigJSON), &sCfg)
 				fps := sCfg.FPS
-				if fps <= 0 || fps > 10 {
-					fps = 3
+				if fps <= 0 || fps > 15 {
+					fps = 6
 				}
 				_ = sendJSON(map[string]any{
 					"type":       "session.accepted",
@@ -395,10 +466,10 @@ func runWSLoop(cfg *AgentConfig) {
 	}
 }
 
-// RustDesk-style cross-platform mouse & keyboard injection for PC Remote Desktop sessions.
+// RustDesk-style cross-platform mouse, gesture & full keyboard (F1-F12 + combos) injection for PC Remote Desktop sessions.
 func handleDesktopRemoteInput(raw json.RawMessage) {
 	var p struct {
-		Action string  `json:"action"` // click | dblclick | swipe | scroll | key | text
+		Action string  `json:"action"` // move | mousedown | mouseup | click | dblclick | swipe | scroll | key | text
 		Button string  `json:"button"` // left | right
 		NormX  float64 `json:"norm_x"`
 		NormY  float64 `json:"norm_y"`
@@ -411,6 +482,7 @@ func handleDesktopRemoteInput(raw json.RawMessage) {
 		Ctrl   bool    `json:"ctrl"`
 		Alt    bool    `json:"alt"`
 		Shift  bool    `json:"shift"`
+		Meta   bool    `json:"meta"`
 		Text   string  `json:"text"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -425,13 +497,22 @@ func handleDesktopRemoteInput(raw json.RawMessage) {
 		if w <= 0 || h <= 0 {
 			w, h = 1920, 1080
 		}
+		btn := "1"
+		if p.Button == "right" {
+			btn = "3"
+		}
 		switch p.Action {
+		case "move":
+			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
+			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y)).Run()
+		case "mousedown":
+			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
+			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "mousedown", btn).Run()
+		case "mouseup":
+			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
+			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "mouseup", btn).Run()
 		case "click", "tap":
 			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
-			btn := "1"
-			if p.Button == "right" {
-				btn = "3"
-			}
 			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x), strconv.Itoa(y), "click", btn).Run()
 		case "dblclick":
 			x, y := int(p.NormX*float64(w)), int(p.NormY*float64(h))
@@ -441,30 +522,54 @@ func handleDesktopRemoteInput(raw json.RawMessage) {
 			x2, y2 := int(p.X2*float64(w)), int(p.Y2*float64(h))
 			_ = exec.CommandContext(ctx, "xdotool", "mousemove", strconv.Itoa(x1), strconv.Itoa(y1), "mousedown", "1", "mousemove", strconv.Itoa(x2), strconv.Itoa(y2), "mouseup", "1").Run()
 		case "scroll":
-			btn := "4"
+			sbtn := "4"
 			if p.DeltaY < 0 {
-				btn = "5"
+				sbtn = "5"
 			}
-			_ = exec.CommandContext(ctx, "xdotool", "click", "--repeat", "3", btn).Run()
+			_ = exec.CommandContext(ctx, "xdotool", "click", "--repeat", "3", sbtn).Run()
 		case "text":
 			if p.Text != "" {
-				_ = exec.CommandContext(ctx, "xdotool", "type", "--clearmodifiers", p.Text).Run()
+				_ = exec.CommandContext(ctx, "xdotool", "type", "--clearmodifiers", "--delay", "5", p.Text).Run()
 			}
 		case "key":
 			k := mapBrowserKeyToXdo(p.Key)
 			if k != "" {
-				combo := k
+				var parts []string
 				if p.Ctrl {
-					combo = "ctrl+" + combo
+					parts = append(parts, "ctrl")
 				}
 				if p.Alt {
-					combo = "alt+" + combo
+					parts = append(parts, "alt")
 				}
-				_ = exec.CommandContext(ctx, "xdotool", "key", combo).Run()
+				if p.Shift && len(k) > 1 {
+					parts = append(parts, "shift")
+				}
+				if p.Meta {
+					parts = append(parts, "super")
+				}
+				parts = append(parts, k)
+				_ = exec.CommandContext(ctx, "xdotool", "key", "--clearmodifiers", strings.Join(parts, "+")).Run()
 			}
 		}
 	case "windows":
 		switch p.Action {
+		case "move":
+			ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point([int](%.4f*$b.Width),[int](%.4f*$b.Height))`, p.NormX, p.NormY)
+			_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+		case "mousedown":
+			flag := "0x0002"
+			if p.Button == "right" {
+				flag = "0x0008"
+			}
+			ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point([int](%.4f*$b.Width),[int](%.4f*$b.Height)); Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int f,int dx,int dy,int c,int i);' -Name U -Namespace W; [W.U]::mouse_event(%s,0,0,0,0)`, p.NormX, p.NormY, flag)
+			_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+		case "mouseup":
+			flag := "0x0004"
+			if p.Button == "right" {
+				flag = "0x0010"
+			}
+			ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point([int](%.4f*$b.Width),[int](%.4f*$b.Height)); Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int f,int dx,int dy,int c,int i);' -Name U -Namespace W; [W.U]::mouse_event(%s,0,0,0,0)`, p.NormX, p.NormY, flag)
+			_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
 		case "click", "tap", "dblclick":
 			downFlag, upFlag := "0x0002", "0x0004"
 			if p.Button == "right" {
@@ -476,6 +581,10 @@ func handleDesktopRemoteInput(raw json.RawMessage) {
 			}
 			ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $x=[int](%.4f*$b.Width); $y=[int](%.4f*$b.Height); [System.Windows.Forms.Cursor]::Position=New-Object System.Drawing.Point($x,$y); Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int f,int dx,int dy,int c,int i);' -Name U -Namespace W; for($i=0;$i -lt %d;$i++){[W.U]::mouse_event(%s,0,0,0,0);[W.U]::mouse_event(%s,0,0,0,0)}`, p.NormX, p.NormY, clicks, downFlag, upFlag)
 			_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+		case "scroll":
+			delta := p.DeltaY * 120
+			ps := fmt.Sprintf(`Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int f,int dx,int dy,int c,int i);' -Name U -Namespace W; [W.U]::mouse_event(0x0800,0,0,%d,0)`, delta)
+			_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
 		case "text":
 			if p.Text != "" {
 				safe := strings.ReplaceAll(p.Text, "'", "''")
@@ -483,9 +592,24 @@ func handleDesktopRemoteInput(raw json.RawMessage) {
 				_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
 			}
 		case "key":
+			if p.Key == "Meta" || p.Key == "Super_L" {
+				ps := `Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk,byte bScan,int dwFlags,int dwExtraInfo);' -Name K -Namespace W; [W.K]::keybd_event(0x5B,0,0,0); [W.K]::keybd_event(0x5B,0,2,0)`
+				_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
+				return
+			}
 			sk := mapBrowserKeyToSendKeys(p.Key)
 			if sk != "" {
-				ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%s')`, sk)
+				prefix := ""
+				if p.Ctrl {
+					prefix += "^"
+				}
+				if p.Alt {
+					prefix += "%"
+				}
+				if p.Shift && len(sk) > 1 {
+					prefix += "+"
+				}
+				ps := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%s%s')`, prefix, sk)
 				_ = exec.CommandContext(ctx, "powershell", "-NoProfile", "-Command", ps).Run()
 			}
 		}
@@ -516,22 +640,36 @@ func mapBrowserKeyToXdo(k string) string {
 		return "Return"
 	case "Backspace", "BackSpace":
 		return "BackSpace"
+	case "Delete":
+		return "Delete"
 	case "Escape":
 		return "Escape"
 	case "Tab":
 		return "Tab"
-	case "ArrowUp":
+	case "ArrowUp", "Up":
 		return "Up"
-	case "ArrowDown":
+	case "ArrowDown", "Down":
 		return "Down"
-	case "ArrowLeft":
+	case "ArrowLeft", "Left":
 		return "Left"
-	case "ArrowRight":
+	case "ArrowRight", "Right":
 		return "Right"
+	case "Home":
+		return "Home"
+	case "End":
+		return "End"
+	case "PageUp":
+		return "Prior"
+	case "PageDown":
+		return "Next"
+	case "Insert":
+		return "Insert"
+	case "Meta", "Super_L":
+		return "Super_L"
 	case " ":
 		return "space"
 	default:
-		if len(k) == 1 {
+		if len(k) == 1 || (strings.HasPrefix(k, "F") && len(k) <= 3) {
 			return k
 		}
 		return k
@@ -544,18 +682,34 @@ func mapBrowserKeyToSendKeys(k string) string {
 		return "{ENTER}"
 	case "Backspace", "BackSpace":
 		return "{BACKSPACE}"
+	case "Delete":
+		return "{DELETE}"
 	case "Escape":
 		return "{ESC}"
 	case "Tab":
 		return "{TAB}"
-	case "ArrowUp":
+	case "ArrowUp", "Up":
 		return "{UP}"
-	case "ArrowDown":
+	case "ArrowDown", "Down":
 		return "{DOWN}"
-	case "ArrowLeft":
+	case "ArrowLeft", "Left":
 		return "{LEFT}"
-	case "ArrowRight":
+	case "ArrowRight", "Right":
 		return "{RIGHT}"
+	case "Home":
+		return "{HOME}"
+	case "End":
+		return "{END}"
+	case "PageUp":
+		return "{PGUP}"
+	case "PageDown":
+		return "{PGDN}"
+	case "Insert":
+		return "{INS}"
+	case "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12":
+		return "{" + k + "}"
+	case " ":
+		return " "
 	default:
 		if len(k) == 1 {
 			return k

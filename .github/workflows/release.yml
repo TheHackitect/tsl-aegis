@@ -83,6 +83,37 @@ jobs:
             desktop/release/*.exe
             desktop/release/*.dmg
 
+  build-desktop-client:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cmd: pnpm package:linux
+          - os: windows-latest
+            cmd: pnpm package:win
+          - os: macos-latest
+            cmd: pnpm package:mac
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test & Package Desktop Device Client
+        working-directory: desktop-client
+        run: pnpm install && pnpm test && ${{ matrix.cmd }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-client-${{ matrix.os }}
+          path: |
+            desktop-client/release/*.AppImage
+            desktop-client/release/*.deb
+            desktop-client/release/*.exe
+            desktop-client/release/*.dmg
+
   build-android:
     runs-on: ubuntu-latest
     steps:
@@ -121,7 +152,7 @@ jobs:
           path: apk-out/*.apk
 
   publish:
-    needs: [build-server-and-agents, build-desktop, build-android]
+    needs: [build-server-and-agents, build-desktop, build-desktop-client, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

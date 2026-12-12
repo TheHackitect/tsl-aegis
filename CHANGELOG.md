@@ -2,6 +2,19 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.4.0] - 2026-12-12
+
+### Fixed
+- **Eliminated Magisk Superuser Toast Spam & UI Screen Flicker (`RootInspector.kt`, `AegisAgentService.kt`, `SciFiHudViews.kt`, `MainActivity.kt`, `DeviceDetailPage.tsx`)**: Replaced repeated `Runtime.exec("su -c ...")` forks with two long-lived SELinux-safe persistent `su` shell channels (`cmdShell` for commands/fast touch input + raw binary pipe `captureShell` for real-time screen capture). Stopped per-second UI broadcast churn and added delta-guarded `SciFiGaugeView` updates plus a double-buffered `<canvas>` stream renderer in the Web/Admin UI.
+- **Zero Ghost / Duplicate Unattended Streams (`server`, `AegisAgentService.kt`, `DeviceDetailPage.tsx`, `desktop-client`)**: Server now deduplicates active remote sessions per device, supports attaching multiple admins to an existing stream (`join_if_active`), automatically reaps sessions on device WebSocket disconnect, and adds `POST /api/v1/devices/{id}/sessions/end-all` with a live **Active Media Stream Monitor** banner and 1-click **Terminate All Streams** button.
+
+### Added / Upgraded
+- **Dedicated GUI Desktop Device Client for Linux, Windows & macOS (`desktop-client/`)**: Complete Electron + TypeScript managed desktop client mirroring the mobile client/admin architecture — includes a Sci-Fi 4-tab HUD (`HUD`, `Control`, `Logs`, `Server`), background System Tray mode, Electron `desktopCapturer` live remote desktop streaming, real CPU/RAM/Disk/Network telemetry, and automated Linux (`.AppImage`/`.deb`), Windows (`.exe` NSIS), and macOS (`.dmg`) release installers.
+- **Synchronized Multimedia Streaming (`with_audio`)**: Optional live microphone/voice streaming alongside Live Screen and Live Camera sessions, with live mid-stream `Voice Capture ON/OFF` toggling (`session.control`).
+- **RustDesk-Grade Real-Time Interactive Remote Control (`DeviceDetailPage.tsx`, `RootInspector.kt`, `AegisAgentService.kt`, `AegisRemoteControlService.kt`, `pc-agent/main.go`, `desktop-client/`)**: Real-time tap, long-press, swipe, drag-and-drop, cursor move, right/double click, wheel scroll, live full keyboard capture (both Android and PC), modifier combinations (`Ctrl`/`Alt`/`Shift`/`Super`), and collapsible `F1`–`F12` + arrow/navigation shortcut bar.
+- **Upgraded Telephony Call Controls & VoIP/SIP Engine (`TelephonyController.kt`, `VoipSipManager.kt`, `DeviceDetailPage.tsx`)**: Added live uplink/downlink call management (Dial with auto-speakerphone, Answer, Hangup/End, Speakerphone toggle, Uplink Mic Mute/Unmute, Downlink Call Volume slider, DTMF keypad `0–9, *, #`) plus an RFC 3261 pure-Kotlin VoIP/SIP client (Digest MD5 auth, REGISTER/INVITE/BYE, Keystore-encrypted SIP credentials).
+- **Clear Capability Separation (All Phones vs Device Owner vs Root-Only)**: Separated controls across both the Android Client `CONTROL` tab and the Web/Mobile Admin dashboard into Universal (All Devices), Enterprise Device Owner MDM, and Root-Enhanced (Rooted Only) tiers.
+
 ## [1.3.0] - 2026-12-11
 
 ### Fixed

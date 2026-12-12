@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TSL Aegis Desktop Client</title>
+<style>
+  :root {
+    --bg: #020617;
+    --panel: #0b1326;
+    --border: #1e293b;
+    --cyan: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --indigo: #818cf8;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  body { background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; padding: 14px 20px;
+    background: linear-gradient(90deg, #061024, #0a192f); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 36px; height: 36px; border-radius: 10px; background: rgba(56,189,248,.12);
+    border: 1px solid rgba(56,189,248,.4); display: grid; place-items: center; font-weight: 800; color: var(--cyan);
+  }
+  .title { font-size: 15px; font-weight: 700; letter-spacing: .5px; }
+  .subtitle { font-size: 11px; color: var(--muted); }
+  .pill {
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border);
+  }
+  .pill.online { background: rgba(16,185,129,.14); border-color: rgba(16,185,129,.45); color: #34d399; }
+  .pill.offline { background: rgba(148,163,184,.1); color: #94a3b8; }
+  .pill.stream { background: rgba(244,63,94,.18); border-color: rgba(244,63,94,.5); color: #fda4af; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  nav { display: flex; gap: 8px; padding: 10px 20px; background: #050b18; border-bottom: 1px solid var(--border); }
+  nav button {
+    padding: 8px 14px; border-radius: 8px; border: 1px solid transparent; background: transparent;
+    color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; transition: .15s;
+  }
+  nav button.active { background: #0284c7; color: #fff; box-shadow: 0 0 12px rgba(56,189,248,.25); }
+  nav button:hover:not(.active) { background: rgba(30,41,59,.7); color: var(--text); }
+  main { flex: 1; overflow-y: auto; padding: 18px 20px; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+  }
+  .card h3 { font-size: 13px; color: var(--cyan); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
+  .gauge { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .gauge svg { width: 104px; height: 104px; transform: rotate(135deg); }
+  .gauge-wrap { position: relative; width: 104px; height: 104px; }
+  .gauge-val { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .gauge-val small { font-size: 9px; color: var(--muted); letter-spacing: 1px; }
+  .gauge-val strong { font-size: 19px; font-family: monospace; }
+  .gauge-sub { font-size: 11px; color: var(--muted); font-family: monospace; margin-top: 6px; }
+  .btn {
+    padding: 8px 13px; border-radius: 8px; border: 1px solid var(--border); background: #1e293b;
+    color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  .btn.green { background: #059669; border-color: #10b981; color: #fff; }
+  .btn.danger { background: #dc2626; border-color: #f87171; color: #fff; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+  .field label { font-size: 11px; color: var(--muted); }
+  .field input, .field select {
+    padding: 9px 11px; border-radius: 8px; border: 1px solid #334155; background: #020617; color: var(--text); font-size: 12px;
+  }
+  .logs {
+    background: #01040c; border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    height: 410px; overflow-y: auto; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px;
+    color: #7dd3fc; white-space: pre-wrap; line-height: 1.5;
+  }
+  .badge { font-size: 10px; padding: 2px 8px; border-radius: 999px; font-weight: 700; }
+  .badge.std { background: rgba(56,189,248,.15); color: #7dd3fc; }
+  .badge.root { background: rgba(245,158,11,.15); color: #fcd34d; }
+  .notice {
+    padding: 10px 14px; border-radius: 10px; font-size: 12px; margin-bottom: 12px;
+    background: rgba(56,189,248,.1); border: 1px solid rgba(56,189,248,.35); color: #bae6fd; display: none;
+  }
+  .notice.show { display: block; }
+  .chart-box { width: 100%; height: 120px; background: #040914; border-radius: 10px; border: 1px solid var(--border); padding: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">TA</div>
+    <div>
+      <div class="title">TSL AEGIS DESKTOP CLIENT</div>
+      <div class="subtitle" id="hdrMeta">Thehackitect Solutions Limited • https://tslweb.site</div>
+    </div>
+  </div>
+  <div class="row">
+    <span class="pill stream" id="streamBadge" style="display:none"><span class="dot"></span><span id="streamLabel">LIVE STREAM</span></span>
+    <span class="pill offline" id="connPill"><span class="dot"></span><span id="connText">DISCONNECTED</span></span>
+  </div>
+</header>
+
+<nav>
+  <button class="active" data-tab="hud">HUD &amp; Telemetry</button>
+  <button data-tab="control">Control &amp; Privileges</button>
+  <button data-tab="logs">Live Terminal Logs</button>
+  <button data-tab="server">Server &amp; Enrollment</button>
+</nav>
+
+<main>
+  <div id="notice" class="notice"></div>
+
+  <!-- TAB 1: SCI-FI HUD -->
+  <section id="tab-hud" class="tab active">
+    <div id="activeStreamCard" class="card" style="display:none; border-color:rgba(244,63,94,.5); margin-bottom:14px;">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong style="color:#fda4af; font-size:13px;">Active Remote Desktop Session In Progress</strong>
+          <div id="activeStreamInfo" style="font-size:11px; color:#cbd5e1; margin-top:2px;"></div>
+        </div>
+        <button class="btn danger" id="btnStopStream">Terminate Stream Now</button>
+      </div>
+    </div>
+
+    <div class="grid-4">
+      <div class="card gauge">
+        <div class="gauge-wrap">
+          <svg viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="42" fill="none" stroke="#1e293b" stroke-width="7" stroke-dasharray="198 264" stroke-linecap="round"/>
+            <circle id="gCpu" cx="50" cy="50" r="42" fill="none" stroke="#38bdf8" stroke-width="7" stroke-dasharray="198 264" stroke-dashoffset="198" stroke-linecap="round"/>
+          </svg>
+          <div class="gauge-val"><small>CPU</small><strong id="vCpu">0%</strong></div>
+        </div>
+        <div class="gauge-sub" id="sCpu">Measuring...</div>
+      </div>
+      <div class="card gauge">
+        <div class="gauge-wrap">
+          <svg viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="42" fill="none" stroke="#1e293b" stroke-width="7" stroke-dasharray="198 264" stroke-linecap="round"/>
+            <circle id="gRam" cx="50" cy="50" r="42" fill="none" stroke="#818cf8" stroke-width="7" stroke-dasharray="198 264" stroke-dashoffset="198" stroke-linecap="round"/>
+          </svg>
+          <div class="gauge-val"><small>RAM</small><strong id="vRam">0%</strong></div>
+        </div>
+        <div class="gauge-sub" id="sRam">0 / 0 MB</div>
+      </div>
+      <div class="card gauge">
+        <div class="gauge-wrap">
+          <svg viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="42" fill="none" stroke="#1e293b" stroke-width="7" stroke-dasharray="198 264" stroke-linecap="round"/>
+            <circle id="gDisk" cx="50" cy="50" r="42" fill="none" stroke="#f59e0b" stroke-width="7" stroke-dasharray="198 264" stroke-dashoffset="198" stroke-linecap="round"/>
+          </svg>
+          <div class="gauge-val"><small>DISK</small><strong id="vDisk">0%</strong></div>
+        </div>
+        <div class="gauge-sub" id="sDisk">0 / 0 GB</div>
+      </div>
+      <div class="card gauge">
+        <div class="gauge-wrap">
+          <svg viewBox="0 0 100 100">
+            <circle cx="50" cy="50" r="42" fill="none" stroke="#1e293b" stroke-width="7" stroke-dasharray="198 264" stroke-linecap="round"/>
+            <circle id="gLink" cx="50" cy="50" r="42" fill="none" stroke="#10b981" stroke-width="7" stroke-dasharray="198 264" stroke-dashoffset="198" stroke-linecap="round"/>
+          </svg>
+          <div class="gauge-val"><small>UPLINK</small><strong id="vLink">OFF</strong></div>
+        </div>
+        <div class="gauge-sub" id="sLink">Interval: 5s</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>Real-Time Data Throughput (Download vs Upload KB/s)</span>
+        <span style="font-family:monospace; font-size:11px; color:#cbd5e1;" id="netReadout">↓ 0.0 KB/s • ↑ 0.0 KB/s</span>
+      </h3>
+      <div class="chart-box">
+        <svg id="netSvg" width="100%" height="100%" viewBox="0 0 600 100" preserveAspectRatio="none">
+          <polyline id="rxLine" fill="none" stroke="#10b981" stroke-width="2" points="0,95 600,95" />
+          <polyline id="txLine" fill="none" stroke="#f59e0b" stroke-width="2" points="0,95 600,95" />
+        </svg>
+      </div>
+      <div class="row" style="justify-content:space-between; margin-top:10px; font-size:11px; color:var(--muted);">
+        <span><span style="color:#10b981;">■</span> Download KB/s &nbsp; <span style="color:#f59e0b;">■</span> Upload KB/s</span>
+        <span id="hostInfo">Host: —</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: CONTROL & CAPABILITY SEPARATION -->
+  <section id="tab-control" class="tab">
+    <div class="grid-2">
+      <div class="card" style="border-color:rgba(56,189,248,.35);">
+        <h3><span>Standard Desktop Controls</span><span class="badge std">ALL DESKTOPS (LINUX / WINDOWS / MACOS)</span></h3>
+        <p style="font-size:11px; color:var(--muted); margin-bottom:12px;">
+          Available on every Linux, Windows, and macOS computer without administrator elevation.
+        </p>
+        <div class="field">
+          <label style="display:flex; align-items:center; justify-content:space-between; cursor:pointer; background:#020617; padding:10px; border-radius:8px; border:1px solid var(--border);">
+            <span style="color:var(--text); font-weight:600;">Allow Unattended Remote Desktop (RustDesk-style)</span>
+            <input type="checkbox" id="chkUnattended" checked />
+          </label>
+        </div>
+        <div class="field">
+          <label>Telemetry Push Interval (1 – 3600s)</label>
+          <div class="row">
+            <input type="number" id="inpInterval" min="1" max="3600" value="5" style="width:110px;" />
+            <button class="btn primary" id="btnSaveInterval">Apply Interval</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn green" id="btnSyncNow">Force Sync Now</button>
+          <button class="btn" id="btnReconnect">Reconnect Hub</button>
+        </div>
+      </div>
+
+      <div class="card" style="border-color:rgba(245,158,11,.35);">
+        <h3><span>Elevated / Admin Privileges</span><span class="badge root" id="privBadge">STANDARD USER</span></h3>
+        <p style="font-size:11px; color:var(--muted); margin-bottom:12px;">
+          Running TSL Aegis Client as root (Linux systemd / sudo) or Administrator (Windows Service) unlocks privileged remote shell, system reboot, and full workstation management.
+        </p>
+        <div style="font-size:12px; background:#020617; border:1px solid var(--border); border-radius:8px; padding:12px; line-height:1.7;">
+          <div><strong>OS Platform:</strong> <span id="ctrlPlatform">—</span></div>
+          <div><strong>Privilege Mode:</strong> <span id="ctrlPriv">—</span></div>
+          <div><strong>Background Tray:</strong> Active (Closing window minimizes quietly to system tray)</div>
+          <div><strong>Remote Input Engine:</strong> <span id="ctrlInputEngine">—</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: LIVE LOGS -->
+  <section id="tab-logs" class="tab">
+    <div class="card">
+      <h3><span>Live Client Telemetry & Audit Log</span></h3>
+      <div class="logs" id="logBox">Initializing TSL Aegis Desktop Client...</div>
+    </div>
+  </section>
+
+  <!-- TAB 4: SERVER & ENROLLMENT (AUTO-HIDES FORM WHEN ENROLLED) -->
+  <section id="tab-server" class="tab">
+    <div id="enrolledCard" class="card" style="display:none; border-color:rgba(16,185,129,.4);">
+      <h3><span>Enrolled &amp; Linked To Management Server</span><span class="badge std" style="background:rgba(16,185,129,.18); color:#34d399;">ENROLLED</span></h3>
+      <div style="font-size:12px; line-height:1.9; margin-bottom:14px; font-family:monospace;">
+        <div>Server URL: <strong id="enrServer" style="color:#7dd3fc;"></strong></div>
+        <div>Device Name: <strong id="enrName"></strong></div>
+        <div>Device ID: <strong id="enrId"></strong></div>
+      </div>
+      <div class="row">
+        <button class="btn primary" id="btnEnrReconnect">Reconnect Now</button>
+        <button class="btn danger" id="btnUnenroll">Unenroll This Computer</button>
+      </div>
+    </div>
+
+    <div id="enrollFormCard" class="card">
+      <h3><span>Enroll This Desktop Computer</span></h3>
+      <p style="font-size:12px; color:var(--muted); margin-bottom:14px;">
+        Generate an enrollment token in your TSL Aegis Web Portal or Desktop Controller, then enter it below to register this Linux/Windows/macOS machine.
+      </p>
+      <form id="enrollForm">
+        <div class="field">
+          <label>Management Server URL</label>
+          <input id="inpServer" placeholder="https://aegis.tslweb.site" required />
+        </div>
+        <div class="field">
+          <label>Enrollment Token</label>
+          <input id="inpToken" placeholder="AEGIS-XXXX-XXXX-XXXX" required />
+        </div>
+        <div class="field">
+          <label>Device Display Name (Optional)</label>
+          <input id="inpName" placeholder="My Workstation" />
+        </div>
+        <button class="btn primary" type="submit" id="btnEnroll">Enroll &amp; Connect</button>
+      </form>
+    </div>
+  </section>
+</main>
+
+<script>
+  const rxHist = new Array(40).fill(0);
+  const txHist = new Array(40).fill(0);
+
+  function showNotice(msg) {
+    const el = document.getElementById('notice');
+    el.textContent = msg;
+    el.classList.add('show');
+    setTimeout(() => el.classList.remove('show'), 4500);
+  }
+
+  function setGauge(id, pct) {
+    const c = Math.max(0, Math.min(100, pct));
+    const arc = 198;
+    document.getElementById(id).setAttribute('stroke-dashoffset', String(arc - (c / 100) * arc));
+  }
+
+  function drawChart() {
+    const maxV = Math.max(10, ...rxHist, ...txHist);
+    const toPts = (arr) => arr.map((v, i) => `${(i / (arr.length - 1)) * 600},${95 - (v / maxV) * 85}`).join(' ');
+    document.getElementById('rxLine').setAttribute('points', toPts(rxHist));
+    document.getElementById('txLine').setAttribute('points', toPts(txHist));
+  }
+
+  function renderState(st) {
+    if (!st) return;
+    document.getElementById('hdrMeta').textContent = `v${st.version} • ${st.osVersion} • Thehackitect Solutions Limited`;
+    const pill = document.getElementById('connPill');
+    pill.className = `pill ${st.connected ? 'online' : 'offline'}`;
+    document.getElementById('connText').textContent = st.connected ? 'ONLINE (WS LIVE)' : (st.enrolled ? 'RECONNECTING...' : 'NOT ENROLLED');
+
+    const sBadge = document.getElementById('streamBadge');
+    const sCard = document.getElementById('activeStreamCard');
+    if (st.activeSessionId) {
+      sBadge.style.display = 'inline-flex';
+      sCard.style.display = 'block';
+      document.getElementById('streamLabel').textContent = `LIVE: ${(st.activeSessionType || 'PC').toUpperCase()}`;
+      document.getElementById('activeStreamInfo').textContent = `Session ID: ${st.activeSessionId} • Streaming desktop to administrator`;
+    } else {
+      sBadge.style.display = 'none';
+      sCard.style.display = 'none';
+    }
+
+    document.getElementById('chkUnattended').checked = !!st.unattendedRemote;
+    document.getElementById('inpInterval').value = st.telemetryIntervalSec || 5;
+    document.getElementById('sLink').textContent = `Interval: ${st.telemetryIntervalSec || 5}s`;
+    document.getElementById('vLink').textContent = st.connected ? 'LIVE' : 'OFF';
+    setGauge('gLink', st.connected ? 100 : 12);
+
+    document.getElementById('ctrlPlatform').textContent = `${st.platform.toUpperCase()} (${st.osVersion})`;
+    document.getElementById('ctrlPriv').textContent = st.rootStatus === 'rooted' ? 'ELEVATED (ROOT / ADMIN)' : 'STANDARD USER';
+    document.getElementById('privBadge').textContent = st.rootStatus === 'rooted' ? 'ROOT / ELEVATED' : 'STANDARD USER';
+    document.getElementById('ctrlInputEngine').textContent = st.platform === 'windows' ? 'Win32 user32.dll + SendKeys' : st.platform === 'linux' ? 'X11 xdotool + Electron DesktopCapturer' : 'CoreGraphics + AppleScript';
+
+    document.getElementById('enrolledCard').style.display = st.enrolled ? 'block' : 'none';
+    document.getElementById('enrollFormCard').style.display = st.enrolled ? 'none' : 'block';
+    if (st.enrolled) {
+      document.getElementById('enrServer').textContent = st.serverUrl;
+      document.getElementById('enrName').textContent = st.deviceName;
+      document.getElementById('enrId').textContent = st.deviceId;
+    }
+
+    if (st.telemetry) {
+      const t = st.telemetry;
+      const ramPct = t.ramTotalMB > 0 ? Math.round((t.ramUsedMB / t.ramTotalMB) * 100) : 0;
+      const diskPct = t.storageTotalMB > 0 ? Math.round((t.storageUsedMB / t.storageTotalMB) * 100) : 0;
+      setGauge('gCpu', t.cpuPct);
+      document.getElementById('vCpu').textContent = `${Math.round(t.cpuPct)}%`;
+      document.getElementById('sCpu').textContent = `${t.arch} • Live`;
+      setGauge('gRam', ramPct);
+      document.getElementById('vRam').textContent = `${ramPct}%`;
+      document.getElementById('sRam').textContent = `${t.ramUsedMB} / ${t.ramTotalMB} MB`;
+      setGauge('gDisk', diskPct);
+      document.getElementById('vDisk').textContent = `${diskPct}%`;
+      document.getElementById('sDisk').textContent = `${(t.storageUsedMB / 1024).toFixed(1)} / ${(t.storageTotalMB / 1024).toFixed(1)} GB`;
+      document.getElementById('netReadout').textContent = `↓ ${t.netRxKbps.toFixed(1)} KB/s • ↑ ${t.netTxKbps.toFixed(1)} KB/s`;
+      document.getElementById('hostInfo').textContent = `Host: ${t.hostname} • Uptime: ${Math.floor(t.uptimeSec / 3600)}h`;
+      rxHist.push(t.netRxKbps); rxHist.shift();
+      txHist.push(t.netTxKbps); txHist.shift();
+      drawChart();
+    }
+    if (Array.isArray(st.logs)) {
+      const lb = document.getElementById('logBox');
+      lb.textContent = st.logs.join('\n') || 'Waiting for events...';
+      lb.scrollTop = lb.scrollHeight;
+    }
+  }
+
+  document.querySelectorAll('nav button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('nav button').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    });
+  });
+
+  document.getElementById('enrollForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const res = await window.aegisClient.enroll(
+      document.getElementById('inpServer').value,
+      document.getElementById('inpToken').value,
+      document.getElementById('inpName').value
+    );
+    showNotice(res.ok ? `Enrolled! Device ID: ${res.deviceId}` : `Enrollment failed: ${res.error}`);
+  });
+  document.getElementById('btnUnenroll').addEventListener('click', async () => {
+    if (!confirm('Unenroll this computer and remove saved credentials?')) return;
+    await window.aegisClient.unenroll();
+    showNotice('Device unenrolled.');
+  });
+  document.getElementById('btnReconnect').addEventListener('click', () => window.aegisClient.reconnect());
+  document.getElementById('btnEnrReconnect').addEventListener('click', () => window.aegisClient.reconnect());
+  document.getElementById('btnSyncNow').addEventListener('click', async () => {
+    await window.aegisClient.syncNow();
+    showNotice('Telemetry synchronized.');
+  });
+  document.getElementById('chkUnattended').addEventListener('change', (e) => window.aegisClient.setUnattended(e.target.checked));
+  document.getElementById('btnSaveInterval').addEventListener('click', () => {
+    window.aegisClient.setIntervalSec(Number(document.getElementById('inpInterval').value));
+    showNotice('Sync interval updated.');
+  });
+  document.getElementById('btnStopStream').addEventListener('click', () => window.aegisClient.stopStream());
+
+  window.aegisClient.onState(renderState);
+  window.aegisClient.onLog((line) => {
+    const lb = document.getElementById('logBox');
+    lb.textContent = (lb.textContent + '\n' + line).trim();
+    lb.scrollTop = lb.scrollHeight;
+  });
+  window.aegisClient.getStatus().then(renderState);
+</script>
+</body>
+</html>

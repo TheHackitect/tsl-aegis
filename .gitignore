@@ -28,6 +28,8 @@ web/dist/
 desktop/dist/
 desktop/release/
 desktop/resources/server-bin/
+desktop-client/dist/
+desktop-client/release/
 *.tsbuildinfo
 npm-debug.log*
 pnpm-debug.log*

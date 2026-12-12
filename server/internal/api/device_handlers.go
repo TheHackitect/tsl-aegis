@@ -528,8 +528,9 @@ func (s *Server) handleCreateRemoteSession(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		SessionType string         `json:"session_type"` // screen | camera | audio | pc | shell
-		Config      map[string]any `json:"config"`
+		SessionType  string         `json:"session_type"` // screen | camera | audio | pc | shell
+		Config       map[string]any `json:"config"`
+		JoinIfActive bool           `json:"join_if_active"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -540,6 +541,34 @@ func (s *Server) handleCreateRemoteSession(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "session_type must be screen, camera, audio, pc, or shell")
 		return
 	}
+
+	// Single-stream deduplication:
+	// 1. If JoinIfActive is requested and an active stream of the same type already exists,
+	//    attach the viewer to that existing session instead of spawning duplicate captures.
+	if req.JoinIfActive {
+		if activeList, err := s.store.ListActiveRemoteSessions(id); err == nil {
+			for i := range activeList {
+				if activeList[i].SessionType == req.SessionType && activeList[i].Status == "active" {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"session":   &activeList[i],
+						"delivered": true,
+						"joined":    true,
+					})
+					return
+				}
+			}
+		}
+	}
+
+	// 2. Otherwise cleanly terminate any previous active/pending sessions on this device so
+	//    ghost or duplicate streams can never accumulate in the database or on the client.
+	if closedIDs, err := s.store.EndActiveRemoteSessionsForDevice(id, ""); err == nil && len(closedIDs) > 0 {
+		for _, oldID := range closedIDs {
+			s.hub.SendToDevice(id, "session.end", oldID, map[string]any{"ended_by": c.Email, "reason": "replaced"})
+			s.hub.BroadcastAdminsSession("session.ended", id, oldID, map[string]any{"ended_by": c.Email, "reason": "replaced"})
+		}
+	}
+
 	cfgBytes, _ := json.Marshal(req.Config)
 	if len(cfgBytes) == 0 || string(cfgBytes) == "null" {
 		cfgBytes = []byte("{}")
@@ -557,11 +586,12 @@ func (s *Server) handleCreateRemoteSession(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	delivered := s.hub.SendToDevice(id, "session.request", rs.ID, rs)
+	s.hub.BroadcastAdminsSession("session.created", id, rs.ID, rs)
 	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "session.request", "device", id, clientIP(r), map[string]any{
 		"session_id":   rs.ID,
 		"session_type": rs.SessionType,
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{"session": rs, "delivered": delivered})
+	writeJSON(w, http.StatusCreated, map[string]any{"session": rs, "delivered": delivered, "joined": false})
 }
 
 func (s *Server) handleEndRemoteSession(w http.ResponseWriter, r *http.Request) {
@@ -571,13 +601,37 @@ func (s *Server) handleEndRemoteSession(w http.ResponseWriter, r *http.Request) 
 		DeviceID string `json:"device_id"`
 	}
 	_ = readJSON(r, &req)
-	_ = s.store.UpdateRemoteSessionStatus(sessionID, "ended")
-	if req.DeviceID != "" {
-		s.hub.SendToDevice(req.DeviceID, "session.end", sessionID, map[string]any{"ended_by": c.Email})
+	deviceID := req.DeviceID
+	if deviceID == "" {
+		if rs, err := s.store.GetRemoteSession(sessionID); err == nil && rs != nil {
+			deviceID = rs.DeviceID
+		}
 	}
-	s.hub.BroadcastAdminsSession("session.ended", req.DeviceID, sessionID, map[string]any{"ended_by": c.Email})
-	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "session.end", "remote_session", sessionID, clientIP(r), nil)
+	_ = s.store.UpdateRemoteSessionStatus(sessionID, "ended")
+	if deviceID != "" {
+		s.hub.SendToDevice(deviceID, "session.end", sessionID, map[string]any{"ended_by": c.Email})
+	}
+	s.hub.BroadcastAdminsSession("session.ended", deviceID, sessionID, map[string]any{"ended_by": c.Email})
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "session.end", "remote_session", sessionID, clientIP(r), map[string]any{"device_id": deviceID})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleEndAllRemoteSessions(w http.ResponseWriter, r *http.Request) {
+	c := getClaims(r)
+	deviceID := r.PathValue("id")
+	closedIDs, err := s.store.EndActiveRemoteSessionsForDevice(deviceID, "")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to terminate active sessions")
+		return
+	}
+	// Wildcard session.end ("") instructs device client to call stopAllMedia() immediately.
+	s.hub.SendToDevice(deviceID, "session.end", "", map[string]any{"ended_by": c.Email, "reason": "end_all"})
+	for _, sid := range closedIDs {
+		s.hub.BroadcastAdminsSession("session.ended", deviceID, sid, map[string]any{"ended_by": c.Email, "reason": "end_all"})
+	}
+	s.hub.BroadcastAdminsSession("session.ended", deviceID, "", map[string]any{"ended_by": c.Email, "reason": "end_all", "closed_count": len(closedIDs)})
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "session.end_all", "device", deviceID, clientIP(r), map[string]any{"closed_count": len(closedIDs)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "closed_count": len(closedIDs), "closed_ids": closedIDs})
 }
 
 // ---------------- Security Events ----------------
@@ -990,7 +1044,17 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	s.hub.RegisterDevice(dev.ID, client)
 	_ = s.store.TouchDevice(dev.ID, clientIP(r), "", "", "", "", dev.DeviceOwner)
 	go client.WritePump()
-	defer s.hub.UnregisterDevice(dev.ID, client)
+	defer func() {
+		s.hub.UnregisterDevice(dev.ID, client)
+		// Clean up any active/pending remote sessions if this device dropped offline (no ghost streams)
+		if !s.hub.IsDeviceOnline(dev.ID) {
+			if closedIDs, err := s.store.EndActiveRemoteSessionsForDevice(dev.ID, ""); err == nil {
+				for _, sid := range closedIDs {
+					s.hub.BroadcastAdminsSession("session.ended", dev.ID, sid, map[string]any{"reason": "device_disconnected"})
+				}
+			}
+		}
+	}()
 
 	// Push any pending queued commands immediately on reconnect
 	if pending, err := s.store.ListPendingCommands(dev.ID); err == nil {
@@ -1023,6 +1087,11 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		switch env.Type {
 		case "session.accepted":
 			_ = s.store.UpdateRemoteSessionStatus(env.SessionID, "active")
+			if closedIDs, err := s.store.EndActiveRemoteSessionsForDevice(dev.ID, env.SessionID); err == nil {
+				for _, oldID := range closedIDs {
+					s.hub.BroadcastAdminsSession("session.ended", dev.ID, oldID, map[string]any{"reason": "superseded"})
+				}
+			}
 			s.hub.BroadcastAdminsSession("session.accepted", dev.ID, env.SessionID, env.Payload)
 		case "session.denied":
 			_ = s.store.UpdateRemoteSessionStatus(env.SessionID, "denied")

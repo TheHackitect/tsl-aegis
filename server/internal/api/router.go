@@ -135,6 +135,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/devices/{id}/commands", s.requireAuth("operator", s.handleCreateCommand))
 	s.mux.Handle("GET /api/v1/devices/{id}/sessions", s.requireAuth("viewer", s.handleListRemoteSessions))
 	s.mux.Handle("POST /api/v1/devices/{id}/sessions", s.requireAuth("operator", s.handleCreateRemoteSession))
+	s.mux.Handle("POST /api/v1/devices/{id}/sessions/end-all", s.requireAuth("operator", s.handleEndAllRemoteSessions))
 	s.mux.Handle("POST /api/v1/sessions/{id}/end", s.requireAuth("operator", s.handleEndRemoteSession))
 
 	// Security Events

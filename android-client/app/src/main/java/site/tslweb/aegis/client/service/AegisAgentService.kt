@@ -67,8 +67,10 @@ class AegisAgentService : Service() {
         @Volatile var pendingSessionResolution: String = "720p"
         @Volatile var pendingSessionFps: Int = 8
         @Volatile var pendingSessionLens: String = "back"
+        @Volatile var pendingSessionWithAudio: Boolean = false
         @Volatile var activeSessionId: String? = null
         @Volatile var activeSessionType: String? = null
+        @Volatile var activeSessionWithAudio: Boolean = false
         @Volatile var lastTelemetryAtMs: Long = 0L
         @Volatile var lastLocationStr: String = "—"
         @Volatile var lastEventSummary: String = "Standby"
@@ -102,6 +104,8 @@ class AegisAgentService : Service() {
     private var cameraStream: CameraStreamManager? = null
     private var audioStream: AudioStreamManager? = null
     private var alarmPlayer: AlarmPlayer? = null
+    private var telephonyCtrl: TelephonyController? = null
+    private var sipManager: VoipSipManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -115,6 +119,18 @@ class AegisAgentService : Service() {
         startQuietForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
 
         alarmPlayer = AlarmPlayer(this)
+        sipManager = VoipSipManager(prefs)
+        telephonyCtrl = TelephonyController(this) { state, num ->
+            appendLog("Call state: $state${if (num.isNotEmpty()) " ($num)" else ""}")
+            scope.launch {
+                reportEvent(
+                    "info",
+                    "call_state",
+                    "Phone call $state${if (num.isNotEmpty()) ": $num" else ""}",
+                    JSONObject().put("state", state).put("number", num)
+                )
+            }
+        }.also { it.startMonitoring() }
 
         screenCapture = ScreenCaptureManager(
             context = this,
@@ -130,7 +146,6 @@ class AegisAgentService : Service() {
                 }
                 val sid = activeSessionId
                 stopAllMedia(notifyServer = true, reason = err)
-                // If root screencap failed, fall back to interactive MediaProjection consent banner
                 if (sid != null) {
                     pendingSessionId = sid
                     pendingSessionType = "screen"
@@ -160,7 +175,7 @@ class AegisAgentService : Service() {
         scope.launch {
             if (prefs.rootShellAuthorized) {
                 val st = RootInspector.detectRootStatus(allowSuProbe = true, forceRefresh = true)
-                appendLog("Startup root check: $st")
+                appendLog("Persistent root shell check: $st")
                 if (st == "rooted") {
                     AegisDeviceAdminReceiver.whitelistBatteryOptimization(this@AegisAgentService)
                 }
@@ -184,10 +199,6 @@ class AegisAgentService : Service() {
         startHeartbeatLoop()
     }
 
-    /**
-     * Uses Android 14/15-safe typed startForeground so unrooted API 34/35 devices (e.g. Redmi/HyperOS)
-     * NEVER throw SecurityException for unheld camera/microphone/mediaProjection types at startup.
-     */
     private fun startQuietForeground(serviceTypes: Int) {
         try {
             val notif = buildQuietNotification()
@@ -251,18 +262,27 @@ class AegisAgentService : Service() {
                     intent.getParcelableExtra("data")
                 }
                 if (sid != null && data != null) {
-                    stopAllMedia(notifyServer = false)
+                    val withAudio = pendingSessionWithAudio
+                    stopAllMedia(notifyServer = true, reason = "replaced by screen session")
                     activeSessionId = sid
                     activeSessionType = "screen"
+                    activeSessionWithAudio = withAudio
                     pendingSessionId = null
                     pendingSessionType = null
                     acquireMediaWakeLock()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startQuietForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                        var fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        if (withAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            fgsTypes = fgsTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        }
+                        startQuietForeground(fgsTypes)
                     }
                     sendSessionState("session.accepted", sid)
                     screenCapture?.start(resCode, data, resolution = pendingSessionResolution, fps = pendingSessionFps)
-                    appendLog("Started MediaProjection screen stream ($pendingSessionResolution @ ${pendingSessionFps}fps)")
+                    if (withAudio) audioStream?.start(sampleRate = 16000)
+                    appendLog("Started MediaProjection screen stream ($pendingSessionResolution @ ${pendingSessionFps}fps${if (withAudio) " + AUDIO" else ""})")
                     notifyUI()
                 }
             }
@@ -276,10 +296,11 @@ class AegisAgentService : Service() {
                 val res = pendingSessionResolution
                 val fps = pendingSessionFps
                 val lens = pendingSessionLens
+                val withAudio = pendingSessionWithAudio
                 pendingSessionId = null
                 pendingSessionType = null
                 if (accepted) {
-                    startApprovedMediaSession(sid, sType, res, fps, lens)
+                    startApprovedMediaSession(sid, sType, res, fps, lens, withAudio)
                 } else {
                     sendSessionState("session.denied", sid)
                     appendLog("Denied $sType session")
@@ -291,42 +312,65 @@ class AegisAgentService : Service() {
         return START_STICKY
     }
 
-    private fun startApprovedMediaSession(sid: String, sType: String, resolution: String, fps: Int, lens: String) {
-        stopAllMedia(notifyServer = false)
+    @Synchronized
+    private fun startApprovedMediaSession(
+        sid: String,
+        sType: String,
+        resolution: String,
+        fps: Int,
+        lens: String,
+        withAudio: Boolean
+    ) {
+        // Always cleanly terminate any previous active session first to prevent ghost/duplicate streams
+        if (activeSessionId != null && activeSessionId != sid) {
+            stopAllMedia(notifyServer = true, reason = "replaced by $sType")
+        } else {
+            stopAllMedia(notifyServer = false)
+        }
         activeSessionId = sid
         activeSessionType = sType
+        activeSessionWithAudio = withAudio || sType == "audio"
         acquireMediaWakeLock()
         sendSessionState("session.accepted", sid)
+
+        var fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCamPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (sType == "camera" && hasCamPerm) fgsTypes = fgsTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if ((sType == "audio" || withAudio) && hasMicPerm) fgsTypes = fgsTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            startQuietForeground(fgsTypes)
+        }
+
         when (sType) {
             "screen" -> {
                 rootScreenStream?.start(resolution = resolution, fps = fps)
-                appendLog("Started unattended root screen stream ($resolution @ ${fps}fps)")
+                if (withAudio && hasMicPerm) audioStream?.start(sampleRate = 16000)
+                appendLog("Started root screen stream ($resolution @ ${fps}fps${if (withAudio) " + AUDIO" else ""})")
             }
             "camera" -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    startQuietForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
-                }
                 cameraStream?.start(lens = lens, resolution = resolution, fps = fps)
-                appendLog("Started live camera stream ($lens, $resolution @ ${fps}fps)")
+                if (withAudio && hasMicPerm) audioStream?.start(sampleRate = 16000)
+                appendLog("Started camera stream ($lens, $resolution @ ${fps}fps${if (withAudio) " + AUDIO" else ""})")
             }
             "audio" -> {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    startQuietForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                }
                 audioStream?.start(sampleRate = 16000)
                 appendLog("Started live audio stream (16kHz PCM)")
             }
         }
         scope.launch {
-            reportEvent("info", "session_accepted", "Active $sType stream started", JSONObject().put("session_id", sid).put("type", sType))
+            reportEvent(
+                "info",
+                "session_accepted",
+                "Active $sType stream started${if (withAudio && sType != "audio") " (with audio)" else ""}",
+                JSONObject().put("session_id", sid).put("type", sType).put("with_audio", activeSessionWithAudio)
+            )
         }
         notifyUI()
     }
 
+    @Synchronized
     private fun stopAllMedia(notifyServer: Boolean, reason: String = "ended") {
         val sid = activeSessionId
         screenCapture?.stop()
@@ -336,6 +380,7 @@ class AegisAgentService : Service() {
         releaseMediaWakeLock()
         activeSessionId = null
         activeSessionType = null
+        activeSessionWithAudio = false
         pendingSessionId = null
         pendingSessionType = null
         startQuietForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -457,6 +502,8 @@ class AegisAgentService : Service() {
                 wsConnecting.set(false)
                 isConnected = false
                 ws = null
+                // Stop active streams on disconnect so no ghost capture lingers unattended
+                if (activeSessionId != null) stopAllMedia(notifyServer = false, reason = "ws closed")
                 appendLog("WebSocket closed (code $code)")
                 notifyUI()
             }
@@ -465,6 +512,7 @@ class AegisAgentService : Service() {
                 wsConnecting.set(false)
                 isConnected = false
                 ws = null
+                if (activeSessionId != null) stopAllMedia(notifyServer = false, reason = "ws failure")
                 appendLog("WebSocket link lost: ${t.message ?: "reconnecting"}")
                 notifyUI()
             }
@@ -494,16 +542,18 @@ class AegisAgentService : Service() {
                 val res = cfg.optString("resolution", "720p")
                 val fps = cfg.optInt("fps", 8).coerceIn(1, 20)
                 val lens = cfg.optString("lens", "back")
+                val withAudio = cfg.optBoolean("with_audio", false)
 
                 pendingSessionResolution = res
                 pendingSessionFps = fps
                 pendingSessionLens = lens
+                pendingSessionWithAudio = withAudio
 
                 if (prefs.unattendedOwnerAccess && canRunUnattended(sType)) {
-                    if (sType == "camera" || sType == "audio") {
+                    if (sType == "camera" || sType == "audio" || withAudio) {
                         AegisDeviceAdminReceiver.grantAllPermissions(this, allowRootFallback = prefs.rootShellAuthorized)
                     }
-                    startApprovedMediaSession(sid, sType, res, fps, lens)
+                    startApprovedMediaSession(sid, sType, res, fps, lens, withAudio)
                 } else {
                     pendingSessionId = sid
                     pendingSessionType = sType
@@ -521,14 +571,43 @@ class AegisAgentService : Service() {
             }
             "session.control" -> {
                 val p = env.optJSONObject("payload") ?: return
-                if (p.optString("action") == "switch_camera" && activeSessionType == "camera") {
-                    val lens = p.optString("lens", "back")
-                    cameraStream?.switchLens(lens)
-                    appendLog("Switched live camera lens to $lens")
+                when (p.optString("action")) {
+                    "switch_camera" -> {
+                        if (activeSessionType == "camera") {
+                            val lens = p.optString("lens", "back")
+                            cameraStream?.switchLens(lens)
+                            appendLog("Switched live camera lens to $lens")
+                        }
+                    }
+                    "toggle_audio" -> {
+                        val enable = p.optBoolean("enabled", false)
+                        if (activeSessionId != null) {
+                            if (enable) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                                    if (activeSessionType == "camera") types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                                    startQuietForeground(types)
+                                }
+                                audioStream?.start(sampleRate = 16000)
+                                activeSessionWithAudio = true
+                                appendLog("Enabled live multimedia audio overlay")
+                            } else {
+                                audioStream?.stop()
+                                activeSessionWithAudio = false
+                                appendLog("Disabled live multimedia audio overlay")
+                            }
+                            notifyUI()
+                        }
+                    }
                 }
             }
             "session.end" -> {
-                stopAllMedia(notifyServer = false, reason = "Ended by admin")
+                val targetSid = env.optString("session_id", "")
+                if (targetSid.isEmpty() || targetSid == activeSessionId || targetSid == pendingSessionId) {
+                    stopAllMedia(notifyServer = false, reason = "Ended by admin")
+                }
             }
             "remote.input" -> {
                 if (activeSessionId == null) return
@@ -541,7 +620,6 @@ class AegisAgentService : Service() {
     private fun canRunUnattended(sessionType: String): Boolean {
         return when (sessionType) {
             "screen" -> {
-                // Only use unattended root screencap if root is ACTUALLY granted by Magisk!
                 if (!prefs.rootShellAuthorized || !RootInspector.hasSuBinary()) return false
                 RootInspector.detectRootStatus(allowSuProbe = true) == "rooted"
             }
@@ -553,6 +631,9 @@ class AegisAgentService : Service() {
         }
     }
 
+    /**
+     * Real-time ultra-low-latency gesture & full keyboard handler (uses persistent root shell or AccessibilityService).
+     */
     private fun handleRemoteInput(p: JSONObject) {
         val dm = resources.displayMetrics
         val rooted = prefs.rootShellAuthorized && RootInspector.detectRootStatus(allowSuProbe = false) == "rooted"
@@ -565,11 +646,18 @@ class AegisAgentService : Service() {
                 if (nx in 0.0..1.0 && ny in 0.0..1.0) {
                     val x = (nx * dm.widthPixels).toInt()
                     val y = (ny * dm.heightPixels).toInt()
-                    if (rooted) {
-                        RootInspector.runCommand("input tap $x $y", asRoot = true, timeoutSec = 5)
-                    } else {
-                        acc?.performTap(x.toFloat(), y.toFloat())
-                    }
+                    if (rooted) RootInspector.runFastRootInput("input tap $x $y")
+                    else acc?.performTap(x.toFloat(), y.toFloat())
+                }
+            }
+            "longpress" -> {
+                val nx = p.optDouble("norm_x", -1.0)
+                val ny = p.optDouble("norm_y", -1.0)
+                if (nx in 0.0..1.0 && ny in 0.0..1.0) {
+                    val x = (nx * dm.widthPixels).toInt()
+                    val y = (ny * dm.heightPixels).toInt()
+                    if (rooted) RootInspector.runFastRootInput("input swipe $x $y $x $y 750")
+                    else acc?.performSwipe(x.toFloat(), y.toFloat(), x.toFloat(), y.toFloat(), 750L)
                 }
             }
             "swipe" -> {
@@ -577,20 +665,36 @@ class AegisAgentService : Service() {
                 val y1 = (p.optDouble("y1", 0.5).coerceIn(0.0, 1.0) * dm.heightPixels).toInt()
                 val x2 = (p.optDouble("x2", 0.5).coerceIn(0.0, 1.0) * dm.widthPixels).toInt()
                 val y2 = (p.optDouble("y2", 0.5).coerceIn(0.0, 1.0) * dm.heightPixels).toInt()
-                val dur = p.optInt("duration_ms", 250).coerceIn(80, 1200)
-                if (rooted) {
-                    RootInspector.runCommand("input swipe $x1 $y1 $x2 $y2 $dur", asRoot = true, timeoutSec = 5)
-                } else {
-                    acc?.performSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur.toLong())
-                }
+                val dur = p.optInt("duration_ms", 200).coerceIn(60, 1200)
+                if (rooted) RootInspector.runFastRootInput("input swipe $x1 $y1 $x2 $y2 $dur")
+                else acc?.performSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur.toLong())
+            }
+            "scroll" -> {
+                val dy = p.optInt("delta_y", 0)
+                val cx = dm.widthPixels / 2
+                val yStart = dm.heightPixels / 2
+                val yEnd = if (dy > 0) (yStart + dm.heightPixels / 4).coerceAtMost(dm.heightPixels - 20) else (yStart - dm.heightPixels / 4).coerceAtLeast(20)
+                if (rooted) RootInspector.runFastRootInput("input swipe $cx $yStart $cx $yEnd 180")
+                else acc?.performSwipe(cx.toFloat(), yStart.toFloat(), cx.toFloat(), yEnd.toFloat(), 180L)
             }
             "keyevent" -> {
                 val code = p.optInt("keycode", -1)
                 if (code > 0) {
-                    if (rooted) {
-                        RootInspector.runCommand("input keyevent $code", asRoot = true, timeoutSec = 5)
-                    } else {
-                        acc?.performKeyCode(code)
+                    if (rooted) RootInspector.runFastRootInput("input keyevent $code")
+                    else acc?.performKeyCode(code)
+                }
+            }
+            "key" -> {
+                val key = p.optString("key", "")
+                val ctrl = p.optBoolean("ctrl", false)
+                if (key.isNotEmpty()) {
+                    val mapped = RootInspector.mapKeyNameToAndroidKeyCode(key, ctrl)
+                    if (mapped > 0) {
+                        if (rooted) RootInspector.runFastRootInput("input keyevent $mapped")
+                        else acc?.performKeyCode(mapped)
+                    } else if (key.length == 1 && !ctrl && rooted) {
+                        val safe = if (key == " ") "%s" else key
+                        RootInspector.runFastRootInput("input text ${RootInspector.shellQuote(safe)}")
                     }
                 }
             }
@@ -598,7 +702,7 @@ class AegisAgentService : Service() {
                 val txt = p.optString("text", "")
                 if (txt.isNotEmpty() && rooted) {
                     val escaped = txt.replace(" ", "%s")
-                    RootInspector.runCommand("input text ${RootInspector.shellQuote(escaped)}", asRoot = true, timeoutSec = 5)
+                    RootInspector.runFastRootInput("input text ${RootInspector.shellQuote(escaped)}")
                 }
             }
         }
@@ -733,6 +837,7 @@ class AegisAgentService : Service() {
             }
             "grant_all_permissions" -> {
                 val (ok, out) = AegisDeviceAdminReceiver.grantAllPermissions(this, allowRootFallback = prefs.rootShellAuthorized)
+                telephonyCtrl?.startMonitoring()
                 postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) out else "", if (ok) "" else out, if (ok) 0 else 1)
             }
             "toggle_wifi" -> {
@@ -757,54 +862,91 @@ class AegisAgentService : Service() {
             }
             "telephony_info" -> {
                 val tel = DeviceDataManager.getFullTelephony(this)
+                telephonyCtrl?.getAudioState()?.let { tel.put("audio_control", it) }
+                sipManager?.status()?.let { tel.put("sip", it) }
                 postCommandResult(cmdId, "completed", tel.toString(2), "", 0)
             }
             "sms_list" -> {
-                val box = p.optString("box", "all")
-                val limit = p.optInt("limit", 50)
-                val res = DeviceDataManager.listSms(this, box, limit)
+                val res = DeviceDataManager.listSms(this, p.optString("box", "all"), p.optInt("limit", 50))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "sms_send" -> {
-                val num = p.optString("number", "")
-                val body = p.optString("message", "")
-                val (ok, msg) = DeviceDataManager.sendSms(this, num, body)
+                val (ok, msg) = DeviceDataManager.sendSms(this, p.optString("number", ""), p.optString("message", ""))
                 postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
             }
             "call_logs" -> {
-                val limit = p.optInt("limit", 60)
-                val res = DeviceDataManager.listCallLogs(this, limit)
+                val res = DeviceDataManager.listCallLogs(this, p.optInt("limit", 60))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "call_place" -> {
-                val num = p.optString("number", "")
-                val (ok, msg) = DeviceDataManager.placeCall(this, num)
+                val (ok, msg) = telephonyCtrl?.placeCall(p.optString("number", ""), p.optBoolean("speakerphone", false))
+                    ?: (false to "Telephony unavailable")
                 postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
             }
+            "call_answer" -> {
+                val (ok, msg) = telephonyCtrl?.answerCall(prefs.rootShellAuthorized) ?: (false to "Telephony unavailable")
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "call_end" -> {
+                val (ok, msg) = telephonyCtrl?.endCall(prefs.rootShellAuthorized) ?: (false to "Telephony unavailable")
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "call_audio_control" -> {
+                val spk = if (p.has("speakerphone")) p.optBoolean("speakerphone") else null
+                val mute = if (p.has("mic_muted")) p.optBoolean("mic_muted") else null
+                val vol = if (p.has("volume_pct")) p.optInt("volume_pct") else null
+                val (ok, msg) = telephonyCtrl?.setCallAudio(spk, mute, vol) ?: (false to "Audio unavailable")
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "call_dtmf" -> {
+                val (ok, msg) = telephonyCtrl?.sendDtmf(p.optString("digits", ""), prefs.rootShellAuthorized) ?: (false to "Unavailable")
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "sip_configure" -> {
+                val res = sipManager?.configure(
+                    p.optString("server", ""),
+                    p.optInt("port", 5060),
+                    p.optString("username", ""),
+                    p.optString("password", ""),
+                    p.optString("display_name", "")
+                ) ?: JSONObject().put("error", "SIP unavailable")
+                postCommandResult(cmdId, "completed", res.toString(), "", 0)
+            }
+            "sip_register" -> {
+                val (ok, res) = sipManager?.register() ?: (false to JSONObject().put("error", "SIP unavailable"))
+                postCommandResult(cmdId, if (ok) "completed" else "failed", res.toString(), if (ok) "" else res.optString("last_response", ""), if (ok) 0 else 1)
+            }
+            "sip_dial" -> {
+                val (ok, res) = sipManager?.dial(p.optString("target", "")) ?: (false to JSONObject().put("error", "SIP unavailable"))
+                postCommandResult(cmdId, if (ok) "completed" else "failed", res.toString(), if (ok) "" else res.optString("last_response", ""), if (ok) 0 else 1)
+            }
+            "sip_hangup" -> {
+                val (ok, res) = sipManager?.hangup() ?: (false to JSONObject())
+                postCommandResult(cmdId, if (ok) "completed" else "failed", res.toString(), "", if (ok) 0 else 1)
+            }
+            "sip_status" -> {
+                val res = sipManager?.status() ?: JSONObject()
+                postCommandResult(cmdId, "completed", res.toString(), "", 0)
+            }
             "contacts_list" -> {
-                val q = p.optString("query", "")
-                val limit = p.optInt("limit", 150)
-                val res = DeviceDataManager.listContacts(this, q, limit)
+                val res = DeviceDataManager.listContacts(this, p.optString("query", ""), p.optInt("limit", 150))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "storage_list" -> {
-                val path = p.optString("path", "")
-                val res = DeviceDataManager.listStorage(path)
+                val res = DeviceDataManager.listStorage(p.optString("path", ""))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "storage_download" -> {
-                val path = p.optString("path", "")
-                val res = DeviceDataManager.readFileBase64(path)
+                val res = DeviceDataManager.readFileBase64(p.optString("path", ""))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "storage_delete" -> {
-                val path = p.optString("path", "")
-                val (ok, msg) = DeviceDataManager.deleteStoragePath(path)
+                val (ok, msg) = DeviceDataManager.deleteStoragePath(p.optString("path", ""))
                 postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
             }
             "accounts_list" -> {
@@ -813,8 +955,7 @@ class AegisAgentService : Service() {
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "app_usage" -> {
-                val hours = p.optInt("hours", 24)
-                val res = DeviceDataManager.getAppUsageAndInventory(this, hours)
+                val res = DeviceDataManager.getAppUsageAndInventory(this, p.optInt("hours", 24))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
@@ -859,7 +1000,6 @@ class AegisAgentService : Service() {
         }
         if (sent) {
             lastTelemetryAtMs = System.currentTimeMillis()
-            notifyUI()
         }
     }
 
@@ -1093,11 +1233,13 @@ class AegisAgentService : Service() {
     }
 
     override fun onDestroy() {
+        telephonyCtrl?.stopMonitoring()
         netCallback?.let {
             try { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it) } catch (_: Exception) {}
         }
         alarmPlayer?.stop()
         stopAllMedia(notifyServer = false)
+        RootInspector.closeCaptureShell()
         ws?.close(1000, "service stopped")
         scope.cancel()
         super.onDestroy()

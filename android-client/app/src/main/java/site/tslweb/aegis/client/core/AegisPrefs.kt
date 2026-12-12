@@ -87,6 +87,21 @@ class AegisPrefs(context: Context) {
         get() = prefs.getInt("location_interval_sec", 15).coerceIn(1, 3600)
         set(v) = prefs.edit().putInt("location_interval_sec", v.coerceIn(1, 3600)).apply()
 
+    var sipConfigJson: String
+        get() {
+            val raw = prefs.getString("sip_config_enc", "") ?: ""
+            if (raw.isEmpty()) return ""
+            return if (raw.startsWith(ENC_PREFIX)) decryptSecret(raw.removePrefix(ENC_PREFIX)) ?: "" else raw
+        }
+        set(v) {
+            if (v.isEmpty()) {
+                prefs.edit().remove("sip_config_enc").apply()
+                return
+            }
+            val stored = encryptSecret(v)?.let { ENC_PREFIX + it } ?: v
+            prefs.edit().putString("sip_config_enc", stored).apply()
+        }
+
     val isEnrolled: Boolean
         get() = serverUrl.isNotEmpty() && deviceId.isNotEmpty() && deviceSecret.isNotEmpty()
 

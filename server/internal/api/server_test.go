@@ -283,7 +283,39 @@ func TestEndToEndLifecycleSecurityAndRealtime(t *testing.T) {
 		t.Fatalf("audit chain verification failed: %d %v", resp.StatusCode, auditVerify)
 	}
 
-	// 10. Hot SQLite backup & restore test
+	// 11. Single-stream deduplication & end-all remote session cleanup (zero ghost streams)
+	resp, s1 := doJSON(t, "POST", ts.URL+"/api/v1/devices/"+deviceID+"/sessions", accessToken, map[string]any{
+		"session_type": "screen", "config": map[string]any{"with_audio": true, "fps": 10},
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("create session 1 failed: %d %v", resp.StatusCode, s1)
+	}
+	resp, s2 := doJSON(t, "POST", ts.URL+"/api/v1/devices/"+deviceID+"/sessions", accessToken, map[string]any{
+		"session_type": "camera", "config": map[string]any{"with_audio": true, "facing": "back"},
+	})
+	if resp.StatusCode != 201 {
+		t.Fatalf("create session 2 failed: %d %v", resp.StatusCode, s2)
+	}
+	resp, listSess := doJSON(t, "GET", ts.URL+"/api/v1/devices/"+deviceID+"/sessions", accessToken, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("list sessions failed: %d", resp.StatusCode)
+	}
+	activeCount := 0
+	for _, raw := range listSess["sessions"].([]any) {
+		st := raw.(map[string]any)["status"].(string)
+		if st == "active" || st == "pending_consent" {
+			activeCount++
+		}
+	}
+	if activeCount != 1 {
+		t.Fatalf("expected exactly 1 active/pending session after replacement, got %d", activeCount)
+	}
+	resp, endAll := doJSON(t, "POST", ts.URL+"/api/v1/devices/"+deviceID+"/sessions/end-all", accessToken, map[string]any{})
+	if resp.StatusCode != 200 || endAll["closed_count"].(float64) != 1 {
+		t.Fatalf("end-all failed: %d %v", resp.StatusCode, endAll)
+	}
+
+	// 12. Hot SQLite backup & restore test
 	resp, bkBody := doJSON(t, "POST", ts.URL+"/api/v1/backups", accessToken, nil)
 	if resp.StatusCode != 201 {
 		t.Fatalf("backup failed: %d %v", resp.StatusCode, bkBody)

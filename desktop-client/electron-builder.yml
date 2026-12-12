@@ -1,0 +1,32 @@
+appId: site.tslweb.aegis.desktopclient
+productName: TSL-Aegis-Client
+copyright: Copyright © 2026 Thehackitect Solutions Limited (https://tslweb.site)
+npmRebuild: false
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+linux:
+  executableName: tsl-aegis-client
+  artifactName: tsl-aegis-client-${version}-${arch}.${ext}
+  desktop:
+    entry:
+      Name: TSL Aegis Client
+      Comment: TSL Aegis Managed Desktop Client (Linux & Windows) — Thehackitect Solutions Limited
+  target:
+    - AppImage
+    - deb
+  category: Utility
+  maintainer: Thehackitect Solutions Limited <dev@tslweb.site>
+deb:
+  afterInstall: build/after-install.sh
+win:
+  artifactName: tsl-aegis-client-${version}-${arch}.${ext}
+  target:
+    - nsis
+mac:
+  artifactName: tsl-aegis-client-${version}-${arch}.${ext}
+  target:
+    - dmg
+  category: public.app-category.utilities

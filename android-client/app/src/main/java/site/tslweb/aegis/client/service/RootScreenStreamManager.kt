@@ -27,7 +27,7 @@ class RootScreenStreamManager(
             "480p" -> 48
             else -> 55
         }
-        val intervalMs = (1000L / fps.coerceIn(1, 10))
+        val intervalMs = (1000L / fps.coerceIn(1, 15))
         running.set(true)
         worker = Thread({
             var consecutiveFailures = 0
@@ -46,7 +46,7 @@ class RootScreenStreamManager(
                     }
                 }
                 val elapsed = System.currentTimeMillis() - t0
-                val sleepMs = (intervalMs - elapsed).coerceAtLeast(50L)
+                val sleepMs = (intervalMs - elapsed).coerceAtLeast(16L)
                 try {
                     Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {

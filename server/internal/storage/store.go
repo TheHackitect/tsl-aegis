@@ -770,6 +770,79 @@ func (s *Store) UpdateRemoteSessionStatus(id, status string) error {
 	return err
 }
 
+func (s *Store) GetRemoteSession(id string) (*RemoteSession, error) {
+	var rs RemoteSession
+	var cr int
+	var createdStr string
+	var ended sql.NullString
+	err := s.db.QueryRow(
+		`SELECT id, device_id, session_type, initiated_by, status, consent_required, config_json, created_at, ended_at
+		 FROM remote_sessions WHERE id = ?`, id,
+	).Scan(&rs.ID, &rs.DeviceID, &rs.SessionType, &rs.InitiatedBy, &rs.Status, &cr, &rs.ConfigJSON, &createdStr, &ended)
+	if err != nil {
+		return nil, err
+	}
+	rs.ConsentRequired = cr == 1
+	rs.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	if ended.Valid && ended.String != "" {
+		t, _ := time.Parse(time.RFC3339Nano, ended.String)
+		rs.EndedAt = &t
+	}
+	return &rs, nil
+}
+
+func (s *Store) ListActiveRemoteSessions(deviceID string) ([]RemoteSession, error) {
+	rows, err := s.db.Query(
+		`SELECT id, device_id, session_type, initiated_by, status, consent_required, config_json, created_at, ended_at
+		 FROM remote_sessions WHERE device_id = ? AND status IN ('active', 'pending_consent') ORDER BY created_at DESC`, deviceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RemoteSession, 0)
+	for rows.Next() {
+		var rs RemoteSession
+		var cr int
+		var createdStr string
+		var ended sql.NullString
+		if err := rows.Scan(&rs.ID, &rs.DeviceID, &rs.SessionType, &rs.InitiatedBy, &rs.Status, &cr, &rs.ConfigJSON, &createdStr, &ended); err != nil {
+			return nil, err
+		}
+		rs.ConsentRequired = cr == 1
+		rs.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		if ended.Valid && ended.String != "" {
+			t, _ := time.Parse(time.RFC3339Nano, ended.String)
+			rs.EndedAt = &t
+		}
+		out = append(out, rs)
+	}
+	return out, nil
+}
+
+// EndActiveRemoteSessionsForDevice cleanly terminates any lingering active/pending sessions
+// for a device (optionally preserving one excludeSessionID) and returns the closed session IDs.
+func (s *Store) EndActiveRemoteSessionsForDevice(deviceID string, excludeSessionID string) ([]string, error) {
+	active, err := s.ListActiveRemoteSessions(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	closed := make([]string, 0, len(active))
+	for _, rs := range active {
+		if excludeSessionID != "" && rs.ID == excludeSessionID {
+			continue
+		}
+		if _, err := s.db.Exec(
+			`UPDATE remote_sessions SET status = 'ended', ended_at = ? WHERE id = ?`,
+			now, rs.ID,
+		); err == nil {
+			closed = append(closed, rs.ID)
+		}
+	}
+	return closed, nil
+}
+
 func (s *Store) ListRemoteSessions(deviceID string) ([]RemoteSession, error) {
 	rows, err := s.db.Query(
 		`SELECT id, device_id, session_type, initiated_by, status, consent_required, config_json, created_at, ended_at

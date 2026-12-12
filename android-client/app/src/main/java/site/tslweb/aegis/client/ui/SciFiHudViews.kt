@@ -63,11 +63,17 @@ class SciFiGaugeView(context: Context) : View(context) {
     private val arcRect = RectF()
 
     fun setMetric(title: String, pct: Float, subtitle: String, colorHex: Int) {
+        val clamped = pct.coerceIn(0f, 100f)
+        val sameText = (label == title && subText == subtitle && accentColor == colorHex)
         label = title
         subText = subtitle
         accentColor = colorHex
-        val clamped = pct.coerceIn(0f, 100f)
-        if (kotlin.math.abs(clamped - targetPct) < 0.2f && animator == null) {
+        // Prevent flicker: skip animation & redraw if metric has not meaningfully changed
+        if (sameText && kotlin.math.abs(clamped - targetPct) < 1.0f) {
+            return
+        }
+        if (kotlin.math.abs(clamped - targetPct) < 1.0f) {
+            targetPct = clamped
             animatedPct = clamped
             invalidate()
             return
@@ -75,7 +81,7 @@ class SciFiGaugeView(context: Context) : View(context) {
         targetPct = clamped
         animator?.cancel()
         animator = ValueAnimator.ofFloat(animatedPct, clamped).apply {
-            duration = 450
+            duration = 380
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 animatedPct = it.animatedValue as Float
