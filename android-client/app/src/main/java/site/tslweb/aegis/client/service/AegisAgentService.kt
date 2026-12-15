@@ -32,9 +32,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import site.tslweb.aegis.client.BuildConfig
 import site.tslweb.aegis.client.admin.AegisDeviceAdminReceiver
+import site.tslweb.aegis.client.admin.DpmPolicyEngine
 import site.tslweb.aegis.client.core.AegisCrypto
 import site.tslweb.aegis.client.core.AegisPrefs
+import site.tslweb.aegis.client.core.AppUpdater
 import site.tslweb.aegis.client.core.DeviceDataManager
+import site.tslweb.aegis.client.core.RootHardeningManager
 import site.tslweb.aegis.client.core.RootInspector
 import site.tslweb.aegis.client.core.TelemetryCollector
 import site.tslweb.aegis.client.ui.MainActivity
@@ -958,6 +961,66 @@ class AegisAgentService : Service() {
                 val res = DeviceDataManager.getAppUsageAndInventory(this, p.optInt("hours", 24))
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
+            }
+            "dpm_catalog" -> {
+                val cat = DpmPolicyEngine.buildDynamicCatalog(this)
+                postCommandResult(cmdId, "completed", cat.toString(), "", 0)
+            }
+            "dpm_execute" -> {
+                val method = p.optString("method", "").trim()
+                val params = p.optJSONObject("params") ?: p
+                if (method.isEmpty()) {
+                    postCommandResult(cmdId, "failed", "", "DPM method required", 1)
+                    return
+                }
+                appendLog("Executing DPM policy: $method")
+                val (ok, msg) = DpmPolicyEngine.executeMethod(this, method, params)
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+                pushTelemetry()
+            }
+            "root_catalog" -> {
+                val cat = RootHardeningManager.buildRootCatalog(this)
+                postCommandResult(cmdId, "completed", cat.toString(), "", 0)
+            }
+            "root_execute" -> {
+                if (!prefs.rootShellAuthorized) {
+                    postCommandResult(cmdId, "denied", "", "Root shell authorization is disabled on this device", 13)
+                    return
+                }
+                val action = p.optString("action", "").trim()
+                val params = p.optJSONObject("params") ?: p
+                if (action.isEmpty()) {
+                    postCommandResult(cmdId, "failed", "", "root action required", 1)
+                    return
+                }
+                appendLog("Executing root hardening action: $action")
+                val (ok, msg) = RootHardeningManager.executeAction(this, action, params)
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+                pushTelemetry()
+            }
+            "check_update" -> {
+                val res = AppUpdater.checkLatestUpdate(this)
+                if (res.isSuccess) {
+                    val info = res.getOrThrow()
+                    val j = JSONObject().apply {
+                        put("current_version", info.currentVersion)
+                        put("latest_version", info.latestVersion)
+                        put("tag_name", info.tagName)
+                        put("update_available", info.updateAvailable)
+                        put("apk_url", info.apkUrl)
+                        put("apk_size_bytes", info.apkSizeBytes)
+                        put("release_notes", info.releaseNotes)
+                        put("html_url", info.htmlUrl)
+                    }
+                    postCommandResult(cmdId, "completed", j.toString(), "", 0)
+                } else {
+                    postCommandResult(cmdId, "failed", "", res.exceptionOrNull()?.message ?: "Update check failed", 1)
+                }
+            }
+            "self_update" -> {
+                appendLog("Starting self-update from GitHub release...")
+                val (ok, msg) = AppUpdater.downloadAndSelfUpdate(this, p.optString("apk_url", ""))
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
             }
             "reboot_device" -> {
                 postCommandResult(cmdId, "completed", "Rebooting device now...", "", 0)

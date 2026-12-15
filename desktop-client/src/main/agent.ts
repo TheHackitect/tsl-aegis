@@ -6,7 +6,7 @@ import { exec, execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
 
 export interface DesktopClientConfig {
   serverUrl: string;

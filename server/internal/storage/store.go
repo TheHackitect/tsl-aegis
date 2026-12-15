@@ -12,6 +12,79 @@ import (
 	"github.com/google/uuid"
 )
 
+// ---------------- App-Lock User Profiles (Client & Admin Internal Security) ----------------
+
+type AppLockProfile struct {
+	ID            string    `json:"id"`
+	Email         string    `json:"email"`
+	AppType       string    `json:"app_type"`
+	DeviceID      string    `json:"device_id"`
+	DisplayName   string    `json:"display_name"`
+	PasswordHash  string    `json:"-"`
+	EmailVerified bool      `json:"email_verified"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+func (s *Store) UpsertAppLockProfile(email, appType, deviceID, displayName, passwordHash string, verified bool) (*AppLockProfile, error) {
+	emailNorm := strings.ToLower(strings.TrimSpace(email))
+	if appType != "client" && appType != "admin" {
+		appType = "client"
+	}
+	now := time.Now().UTC()
+	id := uuid.NewString()
+	_, err := s.db.Exec(
+		`INSERT INTO app_lock_profiles (id, email, app_type, device_id, display_name, password_hash, email_verified, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(email, app_type) DO UPDATE SET
+		   device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE app_lock_profiles.device_id END,
+		   display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE app_lock_profiles.display_name END,
+		   password_hash = excluded.password_hash,
+		   email_verified = CASE WHEN excluded.email_verified = 1 THEN 1 ELSE app_lock_profiles.email_verified END,
+		   updated_at = excluded.updated_at`,
+		id, emailNorm, appType, deviceID, strings.TrimSpace(displayName), passwordHash, boolToInt(verified),
+		now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetAppLockProfile(emailNorm, appType)
+}
+
+func (s *Store) GetAppLockProfile(email, appType string) (*AppLockProfile, error) {
+	var p AppLockProfile
+	var ver int
+	var cr, up string
+	err := s.db.QueryRow(
+		`SELECT id, email, app_type, device_id, display_name, password_hash, email_verified, created_at, updated_at
+		 FROM app_lock_profiles WHERE email = ? AND app_type = ?`,
+		strings.ToLower(strings.TrimSpace(email)), appType,
+	).Scan(&p.ID, &p.Email, &p.AppType, &p.DeviceID, &p.DisplayName, &p.PasswordHash, &ver, &cr, &up)
+	if err != nil {
+		return nil, err
+	}
+	p.EmailVerified = ver == 1
+	p.CreatedAt, _ = time.Parse(time.RFC3339Nano, cr)
+	p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, up)
+	return &p, nil
+}
+
+func (s *Store) MarkAppLockEmailVerified(email, appType string) error {
+	_, err := s.db.Exec(
+		`UPDATE app_lock_profiles SET email_verified = 1, updated_at = ? WHERE email = ? AND app_type = ?`,
+		time.Now().UTC().Format(time.RFC3339Nano), strings.ToLower(strings.TrimSpace(email)), appType,
+	)
+	return err
+}
+
+func (s *Store) UpdateAppLockPassword(email, appType, passwordHash string) error {
+	_, err := s.db.Exec(
+		`UPDATE app_lock_profiles SET password_hash = ?, email_verified = 1, updated_at = ? WHERE email = ? AND app_type = ?`,
+		passwordHash, time.Now().UTC().Format(time.RFC3339Nano), strings.ToLower(strings.TrimSpace(email)), appType,
+	)
+	return err
+}
+
 // ---------------- Users & Sessions ----------------
 
 func (s *Store) UserCount() (int, error) {

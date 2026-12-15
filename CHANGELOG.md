@@ -2,6 +2,17 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.5.0] - 2026-12-15
+
+### Added / Upgraded
+- **Dynamic Android Enterprise Device Owner (DPM) Engine (`DpmPolicyEngine.kt`, `DynamicMdmPanel.tsx`)**: Dynamically introspects the device's Android SDK level & live state across 80+ `DevicePolicyManager` APIs, 43 `UserManager` anti-tamper restrictions, Password/Keyguard policies, App Lifecycle/Kiosk/`PackageInstaller.Session` silent APK install & uninstall, Always-On VPN/Proxy/Enterprise Wi-Fi/CA Certificates, Factory Reset Protection (FRP), Security/Network Audit Logging, Multi-User management, and a 1-click **Activate Maximum Anti-Theft Fortress** preset.
+- **Server-Enforced Multi-Factor Destructive Action Safeguards (`server`, `DynamicMdmPanel.tsx`)**: Critical commands (`wipeData`, `clearDeviceOwnerApp`, `clearApplicationUserData`, `removeUser`, `resetPasswordWithToken`, `pm_clear`, `pm_uninstall`, `power_off`, `reboot_recovery`, `reboot_bootloader`) require explicit confirmation phrase + administrator Argon2id password re-authentication + single-use 6-digit SMTP Email OTP (`POST /api/v1/auth/action-otp`) verified strictly on the server.
+- **GitHub Releases Internal New-Version Detection & Silent Self-Update (`AppUpdater.kt`, `PackageReplacedReceiver.kt`, `AdminMainActivity.kt`, `GET /api/v1/updates/latest`)**: Automatically checks GitHub Releases (via self-hosted server proxy or direct GitHub API), verifies package ID & SHA-256 signing certificate match, and updates in-place silently via Device Owner `PackageInstaller.Session`, root `pm install -r`, or standard `FileProvider` — never requiring removing accounts.
+- **Expanded Rooted Device Power & Hardening Suite (`RootHardeningManager.kt`, `DynamicMdmPanel.tsx`)**: Dynamic root capability catalog featuring `iptables` Lost-Mode Firewall Lockdown/Restore, Recovery Radio Boost (GPS+Wi-Fi+Data ON, Airplane OFF), USB/Wireless ADB toggles, Doze & OOM persistence hardening, SELinux/Kernel/Magisk/Open-Ports/Processes/Logcat audits, package freeze/unfreeze/force-stop/AppOps, and power controls inside the zero-toast persistent root shell.
+- **Reconciled Local Time & Live Relative "Last Seen" (`web/src/utils/time.ts`, `App.tsx`, `DeviceDetailPage.tsx`, `AdminPages.tsx`, `FleetMap.tsx`)**: Displays live-ticking human-readable elapsed time (`X seconds / minutes / hours / days / weeks ago`) paired with exact timestamps reconciled to the admin device's local timezone (e.g. `15 Dec 2026 at 2:35 AM (GMT)` / `(WAT)`).
+- **Internal App Password Lock & Verified Owner Profiles with SMTP Recovery (`AppLockManager.kt`, `MainActivity.kt`, `AdminMainActivity.kt`, `server`)**: Both the Android Client and Mobile Admin apps now require creating a verified Owner Profile (Email + Password with SHOW/HIDE toggle) and lock internally against unauthorized local access while background protection continues running 24/7, with Forgot Password recovery via server-configured SMTP OTP (`/api/v1/app-lock/*`).
+- **Wholesome Authentication UX (`AuthPage.tsx`, `PasswordInput.tsx`, `AdminPages.tsx`)**: Added accessible **View Password Eye / EyeOff** toggles across every password field (Login, Setup, Reset Password, Change Password, Add User, SMTP, VoIP/SIP, Destructive Confirm), live Password Strength meter, Confirm Password checks, Remember Email, OTP resend countdown timer, and self-service **Change Password** (`PUT /api/v1/auth/me/password`).
+
 ## [1.4.0] - 2026-12-12
 
 ### Fixed

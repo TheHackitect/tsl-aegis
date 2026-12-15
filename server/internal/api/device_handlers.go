@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TheHackitect/tsl-aegis/server/internal/config"
 	"github.com/TheHackitect/tsl-aegis/server/internal/realtime"
 	"github.com/TheHackitect/tsl-aegis/server/internal/security"
 	"github.com/TheHackitect/tsl-aegis/server/internal/storage"
@@ -463,6 +464,37 @@ func (s *Server) handleListCommands(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
 }
 
+var destructiveDpmMethods = map[string]bool{
+	"wipeData":                true,
+	"clearDeviceOwnerApp":     true,
+	"clearApplicationUserData": true,
+	"removeUser":              true,
+	"resetPasswordWithToken":  true,
+	"uninstallAllUserCaCerts": true,
+}
+
+var destructiveRootActions = map[string]bool{
+	"pm_clear":          true,
+	"pm_uninstall":      true,
+	"power_off":         true,
+	"reboot_recovery":   true,
+	"reboot_bootloader": true,
+}
+
+func destructiveActionKey(cmdType string, payload map[string]any) (string, bool) {
+	if cmdType == "dpm_execute" {
+		if m, ok := payload["method"].(string); ok && destructiveDpmMethods[m] {
+			return "dpm:" + m, true
+		}
+	}
+	if cmdType == "root_execute" {
+		if a, ok := payload["action"].(string); ok && destructiveRootActions[a] {
+			return "root:" + a, true
+		}
+	}
+	return "", false
+}
+
 func (s *Server) handleCreateCommand(w http.ResponseWriter, r *http.Request) {
 	c := getClaims(r)
 	id := r.PathValue("id")
@@ -472,9 +504,12 @@ func (s *Server) handleCreateCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Type         string         `json:"type"`
-		Payload      map[string]any `json:"payload"`
-		RequiresRoot bool           `json:"requires_root"`
+		Type            string         `json:"type"`
+		Payload         map[string]any `json:"payload"`
+		RequiresRoot    bool           `json:"requires_root"`
+		ConfirmPhrase   string         `json:"confirm_phrase"`
+		ConfirmPassword string         `json:"confirm_password"`
+		OTPCode         string         `json:"otp_code"`
 	}
 	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Type) == "" {
 		writeError(w, http.StatusBadRequest, "command type is required")
@@ -484,6 +519,43 @@ func (s *Server) handleCreateCommand(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "root-level commands require admin or super_admin role")
 		return
 	}
+
+	// Strict multi-factor safeguard on destructive DPM & root commands (wipeData, clearDeviceOwnerApp, etc.)
+	if actionKey, isDestructive := destructiveActionKey(req.Type, req.Payload); isDestructive {
+		if roleRank[c.Role] < roleRank["admin"] {
+			writeError(w, http.StatusForbidden, "destructive device commands require admin or super_admin role")
+			return
+		}
+		if strings.TrimSpace(req.ConfirmPhrase) == "" || req.ConfirmPassword == "" {
+			writeError(w, http.StatusForbidden, "Destructive action blocked: explicit confirmation phrase and administrator password verification are required.")
+			return
+		}
+		actor, err := s.store.GetUserByID(c.UserID)
+		if err != nil || !actor.Active || !security.VerifyPassword(req.ConfirmPassword, actor.PasswordHash) {
+			_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "command.destructive_denied_password", "device", id, clientIP(r), map[string]any{"action": actionKey})
+			writeError(w, http.StatusUnauthorized, "Administrator password verification failed for destructive command.")
+			return
+		}
+		if s.loadSMTPConfig().Configured() {
+			if strings.TrimSpace(req.OTPCode) == "" {
+				writeError(w, http.StatusForbidden, "Destructive action blocked: SMTP is configured, so a 6-digit email OTP code is required.")
+				return
+			}
+			purpose := "destructive_action:" + id + ":" + actionKey
+			if _, err := s.store.VerifyOTP(c.Email, purpose, security.SHA256Hex([]byte(strings.TrimSpace(req.OTPCode)))); err != nil {
+				_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "command.destructive_denied_otp", "device", id, clientIP(r), map[string]any{"action": actionKey, "error": err.Error()})
+				writeError(w, http.StatusUnauthorized, "Destructive action OTP verification failed: "+err.Error())
+				return
+			}
+		}
+		ev, _ := s.store.CreateSecurityEvent(id, "critical", "destructive_command_authorized",
+			"Destructive command authorized by "+c.Email+": "+actionKey,
+			map[string]any{"actor": c.Email, "action": actionKey, "confirm_phrase": req.ConfirmPhrase})
+		if ev != nil {
+			s.hub.BroadcastAdmins("security.event", id, ev)
+		}
+	}
+
 	payloadBytes, _ := json.Marshal(req.Payload)
 	if len(payloadBytes) == 0 || string(payloadBytes) == "null" {
 		payloadBytes = []byte("{}")
@@ -508,6 +580,103 @@ func (s *Server) handleCreateCommand(w http.ResponseWriter, r *http.Request) {
 		"requires_root": cmd.RequiresRoot,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{"command": cmd, "delivered": delivered})
+}
+
+// handleLatestRelease caches and proxies GitHub's latest release metadata for internal app self-updates.
+func (s *Server) handleLatestRelease(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "true"
+	s.updateCacheMu.Lock()
+	if !force && s.updateCache != nil && time.Since(s.updateCachedAt) < 5*time.Minute {
+		cached := s.updateCache
+		s.updateCacheMu.Unlock()
+		writeJSON(w, http.StatusOK, cached)
+		return
+	}
+	s.updateCacheMu.Unlock()
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	req, _ := http.NewRequest("GET", "https://api.github.com/repos/TheHackitect/tsl-aegis/releases/latest", nil)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "TSL-Aegis-Server/"+config.AppVersion)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"version":        config.AppVersion,
+			"tag_name":       "v" + config.AppVersion,
+			"server_version": config.AppVersion,
+			"source":         "local_fallback",
+			"error":          err.Error(),
+		})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"version":        config.AppVersion,
+			"tag_name":       "v" + config.AppVersion,
+			"server_version": config.AppVersion,
+			"source":         "local_fallback",
+			"http_status":    resp.StatusCode,
+		})
+		return
+	}
+	var gh struct {
+		TagName     string `json:"tag_name"`
+		Name        string `json:"name"`
+		Body        string `json:"body"`
+		HTMLURL     string `json:"html_url"`
+		PublishedAt string `json:"published_at"`
+		Assets      []struct {
+			Name               string `json:"name"`
+			Size               int64  `json:"size"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&gh); err != nil {
+		writeError(w, http.StatusBadGateway, "failed to parse GitHub release metadata")
+		return
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(gh.TagName), "v")
+	var clientApkURL, adminApkURL string
+	var clientApkSize, adminApkSize int64
+	assetsOut := make([]map[string]any, 0, len(gh.Assets))
+	for _, a := range gh.Assets {
+		assetsOut = append(assetsOut, map[string]any{
+			"name": a.Name,
+			"size": a.Size,
+			"url":  a.BrowserDownloadURL,
+		})
+		low := strings.ToLower(a.Name)
+		if strings.HasSuffix(low, ".apk") {
+			if strings.Contains(low, "client") {
+				clientApkURL = a.BrowserDownloadURL
+				clientApkSize = a.Size
+			} else if strings.Contains(low, "admin") {
+				adminApkURL = a.BrowserDownloadURL
+				adminApkSize = a.Size
+			}
+		}
+	}
+	result := map[string]any{
+		"tag_name":        gh.TagName,
+		"version":         ver,
+		"name":            gh.Name,
+		"release_notes":   gh.Body,
+		"html_url":        gh.HTMLURL,
+		"published_at":    gh.PublishedAt,
+		"server_version":  config.AppVersion,
+		"client_apk_url":  clientApkURL,
+		"client_apk_size": clientApkSize,
+		"admin_apk_url":   adminApkURL,
+		"admin_apk_size":  adminApkSize,
+		"assets":          assetsOut,
+		"source":          "github",
+	}
+	s.updateCacheMu.Lock()
+	s.updateCache = result
+	s.updateCachedAt = time.Now()
+	s.updateCacheMu.Unlock()
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleListRemoteSessions(w http.ResponseWriter, r *http.Request) {

@@ -28,7 +28,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const AppVersion = "1.4.0"
+const AppVersion = "1.5.0"
 
 var (
 	netStatsMu     sync.Mutex

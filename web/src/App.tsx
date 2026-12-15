@@ -10,6 +10,7 @@ import { DeviceDetailPage } from './pages/DeviceDetailPage';
 import { VPSDeployPage } from './pages/VPSDeployPage';
 import { GuidesPage, GroupsTokensPage, SecurityAuditPage, UsersSettingsPage } from './pages/AdminPages';
 import { FleetMap } from './components/FleetMap';
+import { formatLastSeen, useNowTick } from './utils/time';
 
 type NavKey = 'overview' | 'devices' | 'map' | 'security' | 'enrollment' | 'settings' | 'vps' | 'guides';
 
@@ -41,6 +42,7 @@ export const App: React.FC = () => {
 
   const socketRef = useRef<AdminSocket | null>(null);
   if (!socketRef.current) socketRef.current = new AdminSocket();
+  const nowMs = useNowTick(5000);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -306,12 +308,15 @@ export const App: React.FC = () => {
                     <button onClick={() => setNav('security')} className="text-xs text-sky-400 hover:underline">View All</button>
                   </div>
                   <div className="space-y-2 max-h-80 overflow-y-auto text-xs">
-                    {(summary?.recent_events || []).slice(0, 10).map((ev) => (
-                      <div key={ev.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                        <div className="font-medium">{ev.title}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">{ev.device_name || 'System'} • {new Date(ev.created_at).toLocaleTimeString()}</div>
-                      </div>
-                    ))}
+                    {(summary?.recent_events || []).slice(0, 10).map((ev) => {
+                      const ts = formatLastSeen(ev.created_at, nowMs);
+                      return (
+                        <div key={ev.id} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                          <div className="font-medium">{ev.title}</div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">{ev.device_name || 'System'} • {ts.relative} ({ts.exact})</div>
+                        </div>
+                      );
+                    })}
                     {(summary?.recent_events || []).length === 0 && (
                       <div className="text-slate-500 py-8 text-center">Fleet is calm — enroll a device to start receiving live telemetry.</div>
                     )}
@@ -393,11 +398,16 @@ export const App: React.FC = () => {
                         {grp && <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-400">{grp.name}</span>}
                       </div>
 
-                      <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
-                        <span className="text-[11px] text-slate-500">
-                          {d.last_seen_at ? `Seen ${new Date(d.last_seen_at).toLocaleTimeString()}` : 'Never seen'}
-                        </span>
-                        <button onClick={() => setSelectedDeviceId(d.id)} className="text-sky-400 font-medium hover:underline">
+                      <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-xs gap-2">
+                        <div className="text-[11px] text-slate-500 min-w-0">
+                          {d.last_seen_at ? (
+                            <>
+                              <div className="font-medium text-slate-300 truncate">Last seen: {formatLastSeen(d.last_seen_at, nowMs).relative}</div>
+                              <div className="text-[10px] text-slate-500 truncate">{formatLastSeen(d.last_seen_at, nowMs).exact}</div>
+                            </>
+                          ) : 'Never seen'}
+                        </div>
+                        <button onClick={() => setSelectedDeviceId(d.id)} className="text-sky-400 font-medium hover:underline shrink-0">
                           Manage →
                         </button>
                       </div>

@@ -4,6 +4,8 @@ import {
   Database, BookOpen, Lock, RefreshCw, Download, RotateCcw, Search, Filter, Eye, X, CheckCheck, ShieldCheck,
 } from 'lucide-react';
 import { apiFetch, getServerBaseUrl } from '../api/client';
+import { PasswordInput } from '../components/PasswordInput';
+import { formatLocalDateTime, formatRelativeTime } from '../utils/time';
 import type { AuditLog, BackupInfo, DeviceGroup, EnrollmentToken, SecurityEvent, SMTPConfig, User } from '../types/aegis';
 
 export const SecurityAuditPage: React.FC = () => {
@@ -169,7 +171,7 @@ export const SecurityAuditPage: React.FC = () => {
                     <span className="font-mono text-[10px] text-slate-400">{ev.event_type}</span>
                     <span className="font-semibold break-words">{ev.title}</span>
                   </div>
-                  <div className="text-slate-400">{ev.device_name || ev.device_id || 'System'} • {new Date(ev.created_at).toLocaleString()}</div>
+                  <div className="text-slate-400">{ev.device_name || ev.device_id || 'System'} • {formatRelativeTime(ev.created_at)} ({formatLocalDateTime(ev.created_at)})</div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <button
@@ -205,7 +207,7 @@ export const SecurityAuditPage: React.FC = () => {
               >
                 <div className="flex justify-between font-medium">
                   <span className="text-sky-400 font-mono">#{a.id} {a.action}</span>
-                  <span className="text-slate-500">{new Date(a.created_at).toLocaleString()}</span>
+                  <span className="text-slate-500">{formatRelativeTime(a.created_at)} • {formatLocalDateTime(a.created_at)}</span>
                 </div>
                 <div className="text-slate-400 mt-0.5">
                   Actor: <strong>{a.actor_email || 'system'}</strong> ({a.actor_role || 'system'}) • Target: {a.target_type}/{a.target_id} • IP {a.ip}
@@ -234,7 +236,7 @@ export const SecurityAuditPage: React.FC = () => {
                   <div><span className="text-slate-400">Actor:</span> {selectedAudit.actor_email} ({selectedAudit.actor_role})</div>
                   <div><span className="text-slate-400">IP Address:</span> {selectedAudit.ip}</div>
                   <div><span className="text-slate-400">Target:</span> {selectedAudit.target_type} / {selectedAudit.target_id}</div>
-                  <div><span className="text-slate-400">Timestamp:</span> {new Date(selectedAudit.created_at).toLocaleString()}</div>
+                  <div><span className="text-slate-400">Timestamp:</span> {formatLocalDateTime(selectedAudit.created_at)} ({formatRelativeTime(selectedAudit.created_at)})</div>
                 </div>
                 <div className="font-mono text-[10px] bg-slate-950 p-2 rounded border border-slate-800 break-all">
                   <div><span className="text-slate-500">PREV HASH:</span> {selectedAudit.prev_hash}</div>
@@ -251,7 +253,7 @@ export const SecurityAuditPage: React.FC = () => {
               <div className="space-y-2">
                 <div><span className="text-slate-400">Title:</span> <strong>{selectedEvent.title}</strong></div>
                 <div><span className="text-slate-400">Device:</span> {selectedEvent.device_name || selectedEvent.device_id || 'System'} • <span className="text-slate-400">Severity:</span> {selectedEvent.severity}</div>
-                <div><span className="text-slate-400">Timestamp:</span> {new Date(selectedEvent.created_at).toLocaleString()}</div>
+                <div><span className="text-slate-400">Timestamp:</span> {formatLocalDateTime(selectedEvent.created_at)} ({formatRelativeTime(selectedEvent.created_at)})</div>
                 <pre className="bg-black/60 p-3 rounded-lg border border-slate-800 overflow-x-auto max-h-64 font-mono text-[11px] text-sky-300">
                   {formatJson(selectedEvent.details_json)}
                 </pre>
@@ -394,6 +396,9 @@ export const UsersSettingsPage: React.FC<{ currentUser: User; onRefreshUser: () 
   const [newName, setNewName] = useState('');
   const [newPass, setNewPass] = useState('');
   const [newRole, setNewRole] = useState<'admin' | 'operator' | 'viewer'>('operator');
+  const [curPw, setCurPw] = useState('');
+  const [nextPw, setNextPw] = useState('');
+  const [confirmNextPw, setConfirmNextPw] = useState('');
   const [msg, setMsg] = useState('');
 
   const load = async () => {
@@ -420,7 +425,7 @@ export const UsersSettingsPage: React.FC<{ currentUser: User; onRefreshUser: () 
             <input value={smtp.host} onChange={(e) => setSmtp({ ...smtp, host: e.target.value })} placeholder="SMTP Host (smtp.mailgun.org)" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
             <input type="number" value={smtp.port} onChange={(e) => setSmtp({ ...smtp, port: Number(e.target.value) })} placeholder="Port (587 / 465)" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
             <input value={smtp.username} onChange={(e) => setSmtp({ ...smtp, username: e.target.value })} placeholder="SMTP Username" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
-            <input type="password" value={smtp.password || ''} onChange={(e) => setSmtp({ ...smtp, password: e.target.value })} placeholder="SMTP Password (blank = keep)" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
+            <PasswordInput value={smtp.password || ''} onChange={(e) => setSmtp({ ...smtp, password: e.target.value })} placeholder="SMTP Password (blank = keep)" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
             <input value={smtp.from} onChange={(e) => setSmtp({ ...smtp, from: e.target.value })} placeholder="From Address" className="col-span-2 bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
           </div>
           <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -472,6 +477,31 @@ export const UsersSettingsPage: React.FC<{ currentUser: User; onRefreshUser: () 
         </div>
       </div>
 
+      {/* Self-Service Account Password Management */}
+      <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+        <h3 className="text-sm font-semibold flex items-center gap-2"><Lock className="w-4 h-4 text-sky-400" /> Account Security — Change Your Password ({currentUser.email})</h3>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (nextPw.length < 8) { setMsg('New password must be at least 8 characters.'); return; }
+            if (nextPw !== confirmNextPw) { setMsg('New password and confirmation do not match.'); return; }
+            try {
+              await apiFetch('/api/v1/auth/me/password', { method: 'PUT', body: JSON.stringify({ current_password: curPw, new_password: nextPw }) });
+              setCurPw(''); setNextPw(''); setConfirmNextPw('');
+              setMsg('Your administrator password has been updated.');
+            } catch (err: any) {
+              setMsg(err.message || 'Password update failed');
+            }
+          }}
+          className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs items-start"
+        >
+          <PasswordInput required value={curPw} onChange={(e) => setCurPw(e.target.value)} placeholder="Current Password" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
+          <PasswordInput required minLength={8} showStrength value={nextPw} onChange={(e) => setNextPw(e.target.value)} placeholder="New Password (8+ chars)" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
+          <PasswordInput required minLength={8} value={confirmNextPw} onChange={(e) => setConfirmNextPw(e.target.value)} placeholder="Confirm New Password" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
+          <button type="submit" className="rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium py-2 px-3">Update Password</button>
+        </form>
+      </div>
+
       {currentUser.role === 'super_admin' && (
         <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
           <h3 className="text-sm font-semibold flex items-center gap-2"><Users className="w-4 h-4 text-sky-400" /> Administrators & Role-Based Access Control (RBAC)</h3>
@@ -483,11 +513,11 @@ export const UsersSettingsPage: React.FC<{ currentUser: User; onRefreshUser: () 
               setMsg('Administrator account created.');
               load();
             }}
-            className="grid grid-cols-1 md:grid-cols-5 gap-2 text-xs"
+            className="grid grid-cols-1 md:grid-cols-5 gap-2 text-xs items-start"
           >
             <input required value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Full Name" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
             <input required type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="Email" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
-            <input required type="password" minLength={8} value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Password (8+)" className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
+            <PasswordInput required minLength={8} value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="Password (8+)" className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-2" />
             <select value={newRole} onChange={(e) => setNewRole(e.target.value as any)} className="bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2">
               <option value="admin">admin</option>
               <option value="operator">operator</option>

@@ -259,6 +259,19 @@ CREATE TABLE IF NOT EXISTS settings (
 	value TEXT NOT NULL,
 	updated_at DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS app_lock_profiles (
+	id TEXT PRIMARY KEY,
+	email TEXT NOT NULL,
+	app_type TEXT NOT NULL,
+	device_id TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	password_hash TEXT NOT NULL,
+	email_verified INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL,
+	UNIQUE(email, app_type)
+);
 `
 	_, err := s.db.Exec(schema)
 	return err

@@ -315,7 +315,37 @@ func TestEndToEndLifecycleSecurityAndRealtime(t *testing.T) {
 		t.Fatalf("end-all failed: %d %v", resp.StatusCode, endAll)
 	}
 
-	// 12. Hot SQLite backup & restore test
+	// 12. Destructive DPM command safeguard + App-Lock Profile + Change Password test
+	resp, _ = doJSON(t, "POST", ts.URL+"/api/v1/devices/"+deviceID+"/commands", accessToken, map[string]any{
+		"type": "dpm_execute", "payload": map[string]any{"method": "wipeData"},
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 blocking unconfirmed wipeData, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, "POST", ts.URL+"/api/v1/devices/"+deviceID+"/commands", accessToken, map[string]any{
+		"type":             "dpm_execute",
+		"payload":          map[string]any{"method": "wipeData", "flags": 0},
+		"confirm_phrase":   "WIPE DEVICE",
+		"confirm_password": "StrongPassword!2026",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for verified wipeData command, got %d", resp.StatusCode)
+	}
+	// App-lock profile register + verify
+	resp, _ = doJSON(t, "POST", ts.URL+"/api/v1/app-lock/register", "", map[string]any{
+		"email": "owner@tslweb.site", "display_name": "Device Owner", "password": "MyLockPass!99", "app_type": "client", "device_id": deviceID,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("app-lock register failed: %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, "POST", ts.URL+"/api/v1/app-lock/verify", "", map[string]any{
+		"email": "owner@tslweb.site", "password": "MyLockPass!99", "app_type": "client",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("app-lock verify failed: %d", resp.StatusCode)
+	}
+
+	// 13. Hot SQLite backup & restore test
 	resp, bkBody := doJSON(t, "POST", ts.URL+"/api/v1/backups", accessToken, nil)
 	if resp.StatusCode != 201 {
 		t.Fatalf("backup failed: %d %v", resp.StatusCode, bkBody)

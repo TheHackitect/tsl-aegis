@@ -41,6 +41,9 @@ type Server struct {
 	mux            *http.ServeMux
 	alertMu        sync.Mutex
 	lowBatLastSent map[string]time.Time
+	updateCacheMu  sync.Mutex
+	updateCache    map[string]any
+	updateCachedAt time.Time
 }
 
 func NewServer(cfg *config.Config, store *storage.Store) (*Server, error) {
@@ -89,6 +92,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) registerRoutes() {
 	// Health & Public status
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/updates/latest", s.handleLatestRelease)
 	s.mux.HandleFunc("GET /api/v1/auth/setup-status", s.handleSetupStatus)
 	s.mux.HandleFunc("POST /api/v1/auth/setup", s.handleInitialSetup)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
@@ -97,10 +101,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/password-reset/request", s.handlePasswordResetRequest)
 	s.mux.HandleFunc("POST /api/v1/auth/password-reset/confirm", s.handlePasswordResetConfirm)
 
+	// Client & Mobile Admin Internal App-Lock Profile & SMTP Password Reset
+	s.mux.HandleFunc("POST /api/v1/app-lock/register", s.handleAppLockRegister)
+	s.mux.HandleFunc("POST /api/v1/app-lock/verify-email", s.handleAppLockVerifyEmail)
+	s.mux.HandleFunc("POST /api/v1/app-lock/verify", s.handleAppLockVerify)
+	s.mux.HandleFunc("POST /api/v1/app-lock/reset/request", s.handleAppLockResetRequest)
+	s.mux.HandleFunc("POST /api/v1/app-lock/reset/confirm", s.handleAppLockResetConfirm)
+
 	// Authenticated Admin endpoints
 	s.mux.Handle("POST /api/v1/auth/logout", s.requireAuth("viewer", s.handleLogout))
 	s.mux.Handle("GET /api/v1/auth/me", s.requireAuth("viewer", s.handleMe))
 	s.mux.Handle("PUT /api/v1/auth/me/mfa", s.requireAuth("viewer", s.handleToggleMyMFA))
+	s.mux.Handle("PUT /api/v1/auth/me/password", s.requireAuth("viewer", s.handleChangeMyPassword))
+	s.mux.Handle("POST /api/v1/auth/action-otp", s.requireAuth("admin", s.handleRequestActionOTP))
 
 	// Fleet Overview, Groups & Enrollment
 	s.mux.Handle("GET /api/v1/fleet/summary", s.requireAuth("viewer", s.handleFleetSummary))

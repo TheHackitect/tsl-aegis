@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Compass, Crosshair, Layers, LocateFixed, Navigation } from 'lucide-react';
 import type { Device, Geofence, LocationPoint } from '../types/aegis';
+import { formatLastSeen } from '../utils/time';
 
 type MapStyleKey = 'google_hybrid' | 'google_sat' | 'google_roads' | 'osm' | 'dark';
 
@@ -279,7 +280,7 @@ export const FleetMap: React.FC<FleetMapProps> = ({
           Status: ${d.online ? 'Online' : 'Offline'}${d.lost_mode ? ' (LOST MODE)' : ''}<br/>
           Coords: ${loc.lat.toFixed(6)}, ${loc.lng.toFixed(6)}<br/>
           Accuracy: ±${Math.round(loc.accuracy_m)}m<br/>
-          Updated: ${new Date(loc.recorded_at).toLocaleString()}
+          Updated: ${formatLastSeen(loc.recorded_at).combined}
         </div>`
       );
       if (onSelectRef.current) {

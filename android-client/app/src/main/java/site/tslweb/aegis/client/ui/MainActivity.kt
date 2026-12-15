@@ -15,6 +15,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -29,7 +30,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import site.tslweb.aegis.client.BuildConfig
 import site.tslweb.aegis.client.admin.AegisDeviceAdminReceiver
+import site.tslweb.aegis.client.admin.DpmPolicyEngine
 import site.tslweb.aegis.client.core.AegisPrefs
+import site.tslweb.aegis.client.core.AppLockManager
+import site.tslweb.aegis.client.core.AppUpdater
 import site.tslweb.aegis.client.core.RootInspector
 import site.tslweb.aegis.client.core.TelemetryCollector
 import site.tslweb.aegis.client.service.AegisAgentService
@@ -78,6 +82,8 @@ class MainActivity : AppCompatActivity() {
 
     private var hudRefreshJob: Job? = null
     private var lastRefreshMs: Long = 0L
+    private lateinit var lockOverlay: ScrollView
+    private var lockGateMode: String = "unlock" // setup | verify_email | unlock | reset_req | reset_confirm
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
         val granted = results.values.count { it }
@@ -139,6 +145,7 @@ class MainActivity : AppCompatActivity() {
                 registerReceiver(statusReceiver, filter)
             }
         } catch (_: Exception) {}
+        enforceAppLockGate()
         startLiveHudLoop()
         refreshAll()
     }
@@ -243,6 +250,23 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#CBD5E1"))
         }
         header.addView(headerBadge)
+        header.addView(TextView(this).apply {
+            text = "LOCK"
+            textSize = 10.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            background = cardBg("#0F172A", "#38BDF8", 20)
+            setTextColor(Color.parseColor("#38BDF8"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            }
+            setOnClickListener {
+                AppLockManager.lockNow(this@MainActivity)
+                lockGateMode = if (AppLockManager.isProfileConfigured(this@MainActivity)) "unlock" else "setup"
+                renderLockOverlay()
+                lockOverlay.visibility = View.VISIBLE
+            }
+        })
         root.addView(header)
 
         feedbackBanner = TextView(this).apply {
@@ -340,7 +364,305 @@ class MainActivity : AppCompatActivity() {
             bottomNav.addView(btn)
         }
         root.addView(bottomNav)
-        setContentView(root)
+
+        lockOverlay = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#020617"))
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+        }
+
+        val outerRoot = FrameLayout(this).apply {
+            addView(root, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(lockOverlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        setContentView(outerRoot)
+        enforceAppLockGate()
+    }
+
+    private fun makePasswordRow(hintText: String): Pair<LinearLayout, EditText> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardBg("#020617", "#334155", 10)
+            setPadding(dp(10), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        val input = EditText(this).apply {
+            hint = hintText
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = null
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        var shown = false
+        val eyeBtn = TextView(this).apply {
+            text = "SHOW"
+            textSize = 10.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setOnClickListener {
+                shown = !shown
+                input.inputType = if (shown) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                input.setSelection(input.text?.length ?: 0)
+                text = if (shown) "HIDE" else "SHOW"
+            }
+        }
+        row.addView(input)
+        row.addView(eyeBtn)
+        return row to input
+    }
+
+    private fun enforceAppLockGate() {
+        if (!AppLockManager.isProfileConfigured(this)) {
+            lockGateMode = "setup"
+            renderLockOverlay()
+            lockOverlay.visibility = View.VISIBLE
+        } else if (!AppLockManager.isUnlockedRecently(this)) {
+            lockGateMode = "unlock"
+            renderLockOverlay()
+            lockOverlay.visibility = View.VISIBLE
+        } else {
+            lockOverlay.visibility = View.GONE
+        }
+    }
+
+    private fun renderLockOverlay(statusMsg: String = "", statusOk: Boolean = true) {
+        lockOverlay.removeAllViews()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(44), dp(20), dp(28))
+        }
+        col.addView(TextView(this).apply {
+            text = "TSL AEGIS // OWNER SECURITY GATE"
+            textSize = 18f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#38BDF8"))
+        })
+        col.addView(TextView(this).apply {
+            text = when (lockGateMode) {
+                "setup" -> "Create your verified Owner Profile to password-lock TSL Aegis Client internally. Background protection continues running even when locked."
+                "verify_email" -> "Enter the 6-digit verification code sent via your server's SMTP to confirm your email."
+                "reset_req" -> "Forgot password? Enter your profile email to receive a 6-digit SMTP recovery OTP from your server."
+                "reset_confirm" -> "Enter the 6-digit SMTP OTP code and choose a new app lock password."
+                else -> "App locked. Enter your verified Owner Profile password to access device controls."
+            }
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(6), 0, dp(16))
+        })
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#0B1221", "#1E293B", 14)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        val statusBanner = TextView(this).apply {
+            textSize = 12f
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            visibility = if (statusMsg.isNotEmpty()) View.VISIBLE else View.GONE
+            text = statusMsg
+            background = cardBg(if (statusOk) "#052E16" else "#450A0A", if (statusOk) "#10B981" else "#EF4444", 8)
+            setTextColor(Color.parseColor(if (statusOk) "#A7F3D0" else "#FECACA"))
+        }
+        card.addView(statusBanner)
+
+        fun makeField(hintText: String, initial: String = "", inputTypeFlag: Int = InputType.TYPE_CLASS_TEXT): EditText {
+            return EditText(this).apply {
+                hint = hintText
+                setText(initial)
+                inputType = inputTypeFlag
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#64748B"))
+                background = cardBg("#020617", "#334155", 10)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(8)
+                }
+            }
+        }
+
+        val serverField = if (prefs.serverUrl.isBlank() && lockGateMode != "unlock") {
+            makeField("Server URL (optional for SMTP OTP, e.g. https://aegis.tslweb.site)", "https://aegis.tslweb.site", InputType.TYPE_TEXT_VARIATION_URI).also {
+                card.addView(it)
+            }
+        } else null
+
+        when (lockGateMode) {
+            "setup" -> {
+                val nameIn = makeField("Owner Full Name", prefs.lockProfileName)
+                val emailIn = makeField("Owner Email Address", prefs.lockProfileEmail, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+                val (pwRow1, pwIn1) = makePasswordRow("Create Password (6+ chars)")
+                val (pwRow2, pwIn2) = makePasswordRow("Confirm Password")
+                card.addView(nameIn)
+                card.addView(emailIn)
+                card.addView(pwRow1)
+                card.addView(pwRow2)
+                card.addView(makeActionButton("CREATE PROFILE & LOCK APP", "#0284C7") {
+                    val em = emailIn.text.toString().trim()
+                    val nm = nameIn.text.toString().trim().ifEmpty { "Device Owner" }
+                    val p1 = pwIn1.text.toString()
+                    val p2 = pwIn2.text.toString()
+                    if (!em.contains("@") || p1.length < 6) {
+                        renderLockOverlay("Valid email and password (6+ characters) required.", false)
+                        return@makeActionButton
+                    }
+                    if (p1 != p2) {
+                        renderLockOverlay("Passwords do not match.", false)
+                        return@makeActionButton
+                    }
+                    val srv = serverField?.text?.toString()?.trim() ?: prefs.serverUrl
+                    scope.launch(Dispatchers.IO) {
+                        val res = AppLockManager.registerProfile(this@MainActivity, srv, em, nm, p1)
+                        withContext(Dispatchers.Main) {
+                            if (!res.ok) {
+                                renderLockOverlay(res.message, false)
+                            } else if (res.emailVerificationRequired) {
+                                lockGateMode = "verify_email"
+                                renderLockOverlay(res.message, true)
+                            } else {
+                                lockOverlay.visibility = View.GONE
+                                showBanner(res.message, true)
+                            }
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
+                })
+            }
+            "verify_email" -> {
+                val otpIn = makeField("6-Digit Email Verification Code", "", InputType.TYPE_CLASS_NUMBER)
+                card.addView(otpIn)
+                card.addView(makeActionButton("VERIFY EMAIL & ENTER APP", "#059669") {
+                    val code = otpIn.text.toString().trim()
+                    scope.launch(Dispatchers.IO) {
+                        val res = AppLockManager.verifyProfileEmail(this@MainActivity, prefs.serverUrl, prefs.lockProfileEmail, code)
+                        withContext(Dispatchers.Main) {
+                            if (res.ok) {
+                                AppLockManager.markUnlocked(this@MainActivity)
+                                lockOverlay.visibility = View.GONE
+                                showBanner(res.message, true)
+                            } else {
+                                renderLockOverlay(res.message, false)
+                            }
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
+                })
+                card.addView(makeActionButton("Verify Later (Continue)", "#1E293B") {
+                    AppLockManager.markUnlocked(this@MainActivity)
+                    lockOverlay.visibility = View.GONE
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+                })
+            }
+            "unlock" -> {
+                card.addView(TextView(this).apply {
+                    text = "Profile: ${prefs.lockProfileEmail} ${if (prefs.lockEmailVerified) "✓ Verified" else ""}"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#7DD3FC"))
+                    setPadding(0, dp(8), 0, dp(4))
+                })
+                val (pwRow, pwIn) = makePasswordRow("Enter Owner Password")
+                card.addView(pwRow)
+                card.addView(makeActionButton("UNLOCK TSL AEGIS CLIENT", "#0284C7") {
+                    val pw = pwIn.text.toString()
+                    if (AppLockManager.verifyLocalPassword(this@MainActivity, prefs.lockProfileEmail, pw)) {
+                        AppLockManager.markUnlocked(this@MainActivity)
+                        lockOverlay.visibility = View.GONE
+                        showBanner("Unlocked by ${prefs.lockProfileEmail}", true)
+                    } else {
+                        renderLockOverlay("Incorrect password. Try again or reset via SMTP OTP.", false)
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
+                })
+                card.addView(makeActionButton("Forgot Password? Reset via SMTP OTP", "#1E293B") {
+                    lockGateMode = "reset_req"
+                    renderLockOverlay()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+                })
+            }
+            "reset_req" -> {
+                val emailIn = makeField("Verified Profile Email", prefs.lockProfileEmail, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+                card.addView(emailIn)
+                card.addView(makeActionButton("SEND 6-DIGIT SMTP RECOVERY CODE", "#0284C7") {
+                    val em = emailIn.text.toString().trim()
+                    val srv = serverField?.text?.toString()?.trim() ?: prefs.serverUrl
+                    scope.launch(Dispatchers.IO) {
+                        val res = AppLockManager.requestPasswordResetOtp(this@MainActivity, srv, em)
+                        withContext(Dispatchers.Main) {
+                            if (res.ok) {
+                                lockGateMode = "reset_confirm"
+                                renderLockOverlay(res.message, true)
+                            } else {
+                                renderLockOverlay(res.message, false)
+                            }
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
+                })
+                card.addView(makeActionButton("Back to Unlock", "#1E293B") {
+                    lockGateMode = "unlock"
+                    renderLockOverlay()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+                })
+            }
+            "reset_confirm" -> {
+                val otpIn = makeField("6-Digit SMTP OTP Code", "", InputType.TYPE_CLASS_NUMBER)
+                val (pwRow1, pwIn1) = makePasswordRow("New Password (6+ chars)")
+                val (pwRow2, pwIn2) = makePasswordRow("Confirm New Password")
+                card.addView(otpIn)
+                card.addView(pwRow1)
+                card.addView(pwRow2)
+                card.addView(makeActionButton("CONFIRM RESET & UNLOCK", "#059669") {
+                    val code = otpIn.text.toString().trim()
+                    val p1 = pwIn1.text.toString()
+                    val p2 = pwIn2.text.toString()
+                    if (code.length < 6 || p1.length < 6 || p1 != p2) {
+                        renderLockOverlay("Enter 6-digit OTP and matching new password (6+ chars).", false)
+                        return@makeActionButton
+                    }
+                    val srv = serverField?.text?.toString()?.trim() ?: prefs.serverUrl
+                    scope.launch(Dispatchers.IO) {
+                        val res = AppLockManager.confirmPasswordReset(this@MainActivity, srv, prefs.lockProfileEmail, code, p1)
+                        withContext(Dispatchers.Main) {
+                            if (res.ok) {
+                                lockOverlay.visibility = View.GONE
+                                showBanner(res.message, true)
+                            } else {
+                                renderLockOverlay(res.message, false)
+                            }
+                        }
+                    }
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
+                })
+                card.addView(makeActionButton("Back", "#1E293B") {
+                    lockGateMode = "unlock"
+                    renderLockOverlay()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+                })
+            }
+        }
+
+        col.addView(card)
+        lockOverlay.addView(col)
     }
 
     private fun selectTab(idx: Int) {
@@ -581,6 +903,40 @@ class MainActivity : AppCompatActivity() {
         addControlBtn(switchCard, "Grant App Usage Access (Screen Time Analytics)", "#1E293B") {
             try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) {}
         }
+        addControlBtn(switchCard, "Check & Self-Update from GitHub Releases (v${BuildConfig.VERSION_NAME})", "#0EA5E9") {
+            showBanner("Checking GitHub Releases for newer TSL Aegis Client...", true)
+            scope.launch(Dispatchers.IO) {
+                val res = AppUpdater.checkLatestUpdate(this@MainActivity)
+                withContext(Dispatchers.Main) {
+                    if (res.isFailure) {
+                        showBanner("Update check failed: ${res.exceptionOrNull()?.message}", false)
+                        return@withContext
+                    }
+                    val info = res.getOrThrow()
+                    if (!info.updateAvailable) {
+                        showBanner("You are up to date! Installed: v${info.currentVersion}, Latest: v${info.latestVersion}", true)
+                    } else {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("Update Available: v${info.latestVersion}")
+                            .setMessage("Current: v${info.currentVersion}\nLatest: ${info.tagName} (${info.apkSizeBytes / 1024} KB)\n\nUpdate in-place now without removing Device Owner or accounts?")
+                            .setPositiveButton("Self-Update Now") { _, _ ->
+                                showBanner("Downloading & verifying ${info.tagName}...", true)
+                                scope.launch(Dispatchers.IO) {
+                                    val (ok, msg) = AppUpdater.downloadAndSelfUpdate(this@MainActivity, info.apkUrl)
+                                    withContext(Dispatchers.Main) { showBanner(msg, ok) }
+                                }
+                            }
+                            .setNegativeButton("Later", null)
+                            .show()
+                    }
+                }
+            }
+        }
+        addControlBtn(switchCard, "Update Owner App-Lock Profile / Change Password", "#334155") {
+            lockGateMode = "setup"
+            renderLockOverlay()
+            lockOverlay.visibility = View.VISIBLE
+        }
         addControlBtn(switchCard, "Enable Device Admin (Remote Lock)", "#1E293B") {
             val i = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, AegisDeviceAdminReceiver.componentName(this@MainActivity))
@@ -603,6 +959,11 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#10B981"))
             setPadding(0, 0, 0, dp(4))
         })
+        addControlBtn(doCard, "Activate Maximum Anti-Theft Fortress (All Locks + Logging)", "#047857") {
+            val (ok, msg) = DpmPolicyEngine.executeMethod(this, "applyAntiTheftFortress", JSONObject())
+            showBanner(msg, ok)
+            refreshAll(force = true)
+        }
         addControlBtn(doCard, "Apply Device Owner Hardening + Lock Location & Airplane", "#059669") {
             val (ok, msg) = AegisDeviceAdminReceiver.applyDeviceOwnerHardening(this)
             showBanner(msg, ok)

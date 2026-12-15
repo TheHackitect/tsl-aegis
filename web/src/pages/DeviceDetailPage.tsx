@@ -9,6 +9,9 @@ import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianG
 import { apiFetch, type AdminSocket } from '../api/client';
 import type { Device, DeviceCommand, Geofence, LocationPoint, RemoteSession, TelemetrySample, User } from '../types/aegis';
 import { FleetMap } from '../components/FleetMap';
+import { PasswordInput } from '../components/PasswordInput';
+import { DynamicMdmPanel } from '../components/DynamicMdmPanel';
+import { formatLastSeen, useNowTick } from '../utils/time';
 
 const SciFiSvgGauge: React.FC<{ label: string; pct: number; subtitle: string; color: string }> = ({ label, pct, subtitle, color }) => {
   const clamped = Math.max(0, Math.min(100, Math.round(pct)));
@@ -102,6 +105,12 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   const [sipStatus, setSipStatus] = useState<any>(null);
   const [contacts, setContacts] = useState<any[]>([]);
   const [contactFilter, setContactFilter] = useState('');
+
+  // Dynamic DPM & Root Catalog + GitHub Release Update state
+  const [dpmCatalog, setDpmCatalog] = useState<any>(null);
+  const [rootCatalog, setRootCatalog] = useState<any>(null);
+  const [latestRelease, setLatestRelease] = useState<any>(null);
+  const nowMs = useNowTick(5000);
 
   // Storage, Accounts, App Usage state
   const [storagePath, setStoragePath] = useState('/storage/emulated/0');
@@ -261,6 +270,23 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
           if (typeof parsed.volume_pct === 'number') setCallVolumePct(parsed.volume_pct);
           flash(`Call Audio updated: Speaker=${parsed.speakerphone ? 'ON' : 'OFF'}, Mic=${parsed.mic_muted ? 'MUTED' : 'LIVE'}, Vol=${parsed.volume_pct ?? callVolumePct}%`, 'ok');
           break;
+        case 'dpm_catalog':
+          setDpmCatalog(parsed);
+          flash(`Loaded ${parsed.total_controls || (parsed.controls || []).length} live Device Owner DPM controls (Android ${parsed.android_release || ''} API ${parsed.sdk_int || ''}).`, 'ok');
+          break;
+        case 'root_catalog':
+          setRootCatalog(parsed);
+          flash(`Loaded ${parsed.total_controls || (parsed.controls || []).length} root hardening & power controls.`, 'ok');
+          break;
+        case 'check_update':
+          setLatestRelease({ version: parsed.latest_version, tag_name: parsed.tag_name, client_apk_url: parsed.apk_url, release_notes: parsed.release_notes });
+          flash(
+            parsed.update_available
+              ? `Update available on GitHub: v${parsed.latest_version} (device is on v${parsed.current_version}).`
+              : `Device is up to date (v${parsed.current_version}).`,
+            'ok'
+          );
+          break;
       }
     } catch {
       if (stdout) flash(stdout.slice(0, 160), 'ok');
@@ -413,13 +439,19 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
     type: string,
     payload: Record<string, any> = {},
     requiresRoot = false,
-    structuredTrack = false
+    structuredTrack = false,
+    confirmAuth?: { confirm_phrase: string; confirm_password: string; otp_code?: string }
   ) => {
     setBusyAction(label);
     try {
       const res = await apiFetch<{ command: DeviceCommand; delivered: boolean }>(`/api/v1/devices/${deviceId}/commands`, {
         method: 'POST',
-        body: JSON.stringify({ type, payload, requires_root: requiresRoot }),
+        body: JSON.stringify({
+          type,
+          payload,
+          requires_root: requiresRoot,
+          ...(confirmAuth || {}),
+        }),
       });
       if (structuredTrack && res.command?.id) {
         pendingCmdMapRef.current.set(res.command.id, type);
@@ -431,6 +463,7 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
       );
     } catch (e: any) {
       flash(`${label} failed: ${e.message}`, 'err');
+      if (confirmAuth) throw e;
     } finally {
       setBusyAction(null);
     }
@@ -747,6 +780,10 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {device.manufacturer} {device.model} • {device.os_version} ({device.arch}) • App v{device.app_version || '1.0.0'} • IP {device.last_ip || 'N/A'}
             </p>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Last seen: <strong className="text-slate-200">{formatLastSeen(device.last_seen_at, nowMs).relative}</strong>{' '}
+              <span className="text-slate-500">({formatLastSeen(device.last_seen_at, nowMs).exact})</span>
+            </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -778,7 +815,7 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
           { id: 'comms', label: 'Telephony, SMS & Calls' },
           { id: 'data', label: 'Storage, Apps & Accounts' },
           { id: 'shell', label: 'ADB & Root Shell' },
-          { id: 'protection', label: 'Control, Locks & Policy' },
+          { id: 'protection', label: 'DPM, Root, Locks & Updates' },
         ].map((item) => (
           <button
             key={item.id}
@@ -1491,7 +1528,7 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               <input value={sipServer} onChange={(e) => setSipServer(e.target.value)} placeholder="SIP Server / PBX host" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
               <input type="number" value={sipPort} onChange={(e) => setSipPort(Number(e.target.value) || 5060)} placeholder="Port (5060)" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
               <input value={sipUsername} onChange={(e) => setSipUsername(e.target.value)} placeholder="SIP Username / Ext" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
-              <input type="password" value={sipPassword} onChange={(e) => setSipPassword(e.target.value)} placeholder="SIP Password" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
+              <PasswordInput value={sipPassword} onChange={(e) => setSipPassword(e.target.value)} placeholder="SIP Password" className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
               <input value={sipDisplayName} onChange={(e) => setSipDisplayName(e.target.value)} placeholder="Display Name" className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700" />
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1701,6 +1738,34 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
       {/* TAB 7: CAPABILITY-SEPARATED CONTROLS (ALL PHONES vs DEVICE OWNER vs ROOT-ONLY) */}
       {tab === 'protection' && (
         <div className="space-y-5">
+          {/* DYNAMIC ENTERPRISE DPM + ROOT HARDENING + GITHUB SELF-UPDATE ENGINE */}
+          {device.platform === 'android' && (
+            <DynamicMdmPanel
+              device={device}
+              isRootedDevice={isRootedDevice}
+              dpmCatalog={dpmCatalog}
+              rootCatalog={rootCatalog}
+              latestRelease={latestRelease}
+              busyAction={busyAction}
+              onRefreshDpm={() => dispatchCommand('Fetch Live DPM Catalog', 'dpm_catalog', {}, false, true)}
+              onRefreshRoot={() => dispatchCommand('Fetch Root Power Catalog', 'root_catalog', {}, true, true)}
+              onCheckUpdate={async () => {
+                try {
+                  const rel = await apiFetch<any>('/api/v1/updates/latest?force=true');
+                  setLatestRelease(rel);
+                  flash(`Latest GitHub Release: v${rel.version} (Device is on v${device.app_version || '1.0.0'})`, 'ok');
+                } catch {
+                  dispatchCommand('Check Device Update', 'check_update', {}, false, true);
+                }
+              }}
+              onSelfUpdate={(apkUrl) => {
+                if (!confirm(`Trigger silent self-update on ${device.name}?`)) return;
+                dispatchCommand('Silent Self-Update', 'self_update', apkUrl ? { apk_url: apkUrl } : {}, false, false);
+              }}
+              onExecuteCommand={dispatchCommand}
+            />
+          )}
+
           {/* TIER 1: UNIVERSAL FEATURES (ALL DEVICES — ROOTED & UNROOTED) */}
           <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-sky-500/30 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">

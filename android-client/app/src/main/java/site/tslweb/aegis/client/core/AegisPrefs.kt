@@ -102,6 +102,60 @@ class AegisPrefs(context: Context) {
             prefs.edit().putString("sip_config_enc", stored).apply()
         }
 
+    var resetPasswordTokenB64: String
+        get() {
+            val raw = prefs.getString("dpm_reset_tok_enc", "") ?: ""
+            if (raw.isEmpty()) return ""
+            return if (raw.startsWith(ENC_PREFIX)) decryptSecret(raw.removePrefix(ENC_PREFIX)) ?: "" else raw
+        }
+        set(v) {
+            if (v.isEmpty()) {
+                prefs.edit().remove("dpm_reset_tok_enc").apply()
+                return
+            }
+            val stored = encryptSecret(v)?.let { ENC_PREFIX + it } ?: v
+            prefs.edit().putString("dpm_reset_tok_enc", stored).apply()
+        }
+
+    var lockProfileEmail: String
+        get() = prefs.getString("lock_profile_email", "") ?: ""
+        set(v) = prefs.edit().putString("lock_profile_email", v.trim().lowercase()).apply()
+
+    var lockProfileName: String
+        get() = prefs.getString("lock_profile_name", "") ?: ""
+        set(v) = prefs.edit().putString("lock_profile_name", v.trim()).apply()
+
+    var lockPasswordSalt: String
+        get() = prefs.getString("lock_pw_salt", "") ?: ""
+        set(v) = prefs.edit().putString("lock_pw_salt", v).apply()
+
+    var lockPasswordHash: String
+        get() {
+            val raw = prefs.getString("lock_pw_hash_enc", "") ?: ""
+            if (raw.isEmpty()) return ""
+            return if (raw.startsWith(ENC_PREFIX)) decryptSecret(raw.removePrefix(ENC_PREFIX)) ?: "" else raw
+        }
+        set(v) {
+            if (v.isEmpty()) {
+                prefs.edit().remove("lock_pw_hash_enc").apply()
+                return
+            }
+            val stored = encryptSecret(v)?.let { ENC_PREFIX + it } ?: v
+            prefs.edit().putString("lock_pw_hash_enc", stored).apply()
+        }
+
+    var lockEmailVerified: Boolean
+        get() = prefs.getBoolean("lock_email_verified", false)
+        set(v) = prefs.edit().putBoolean("lock_email_verified", v).apply()
+
+    var lockEnabled: Boolean
+        get() = prefs.getBoolean("lock_enabled", false)
+        set(v) = prefs.edit().putBoolean("lock_enabled", v).apply()
+
+    var lastUnlockAtMs: Long
+        get() = prefs.getLong("lock_last_unlock_ms", 0L)
+        set(v) = prefs.edit().putLong("lock_last_unlock_ms", v).apply()
+
     val isEnrolled: Boolean
         get() = serverUrl.isNotEmpty() && deviceId.isNotEmpty() && deviceSecret.isNotEmpty()
 
