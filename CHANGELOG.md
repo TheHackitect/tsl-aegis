@@ -2,6 +2,11 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.5.1] - 2026-12-27
+
+### Changed
+- **Removed Redundant Local Android App-Lock Password Gates (`android-client`, `android-admin`)**: Both TSL Aegis Client and TSL Aegis Mobile Admin now launch straight into their interfaces without requiring a duplicate local Android password screen (since mobile devices already provide native OS/app lock protection). Internet-facing **Web Admin Portal** authentication (Argon2id + Email OTP 2FA + RBAC) remains strictly enforced.
+
 ## [1.5.0] - 2026-12-15
 
 ### Added / Upgraded
