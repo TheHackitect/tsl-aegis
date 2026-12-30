@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Shield, Terminal, Search, RefreshCw, AlertTriangle, CheckCircle2, Lock, Unlock,
   DownloadCloud, KeyRound, Mail, Flame, Wrench,
@@ -84,6 +84,11 @@ export const DynamicMdmPanel: React.FC<DynamicMdmPanelProps> = ({
   const [dpmCat, setDpmCat] = useState('all');
   const [search, setSearch] = useState('');
   const [formValues, setFormValues] = useState<Record<string, Record<string, any>>>({});
+  const [optimisticToggles, setOptimisticToggles] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setOptimisticToggles({});
+  }, [dpmCatalog]);
 
   // Multi-factor Destructive Confirmation Modal state
   const [pendingDanger, setPendingDanger] = useState<{
@@ -146,11 +151,17 @@ export const DynamicMdmPanel: React.FC<DynamicMdmPanelProps> = ({
       return;
     }
     if (item.risk === 'sensitive') {
-      if (!confirm(`Confirm sensitive action on ${device.name}:\n\n${item.label}\n${item.description}`)) return;
+      const isTurningOff = item.kind === 'toggle' && params.enabled === false;
+      if (!isTurningOff) {
+        if (!confirm(`Confirm sensitive action on ${device.name}:\n\n${item.label}\n${item.description}`)) return;
+      }
     }
     if (kind === 'dpm') {
-      await onExecuteCommand(`DPM: ${item.label}`, 'dpm_execute', { method: item.id, params }, false, false);
-      setTimeout(onRefreshDpm, 900);
+      if (item.kind === 'toggle' && typeof params.enabled === 'boolean') {
+        setOptimisticToggles((prev) => ({ ...prev, [item.id]: !!params.enabled }));
+      }
+      await onExecuteCommand(`DPM: ${item.label}${item.kind === 'toggle' ? (params.enabled ? ' (ON)' : ' (OFF)') : ''}`, 'dpm_execute', { method: item.id, params }, false, true);
+      setTimeout(onRefreshDpm, 1400);
     } else {
       await onExecuteCommand(`Root: ${item.label}`, 'root_execute', { action: item.id, params }, true, false);
     }
@@ -326,6 +337,50 @@ export const DynamicMdmPanel: React.FC<DynamicMdmPanelProps> = ({
             </div>
           )}
 
+          {/* Emergency 1-Click UI & Policy Recovery Bar (works immediately on all client versions) */}
+          {device.device_owner && (
+            <div className="p-3 rounded-xl bg-sky-950/30 border border-sky-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-sky-200 font-medium flex items-center gap-1.5">
+                <Unlock className="w-3.5 h-3.5 text-sky-400" /> Quick Recovery (Always Reversible):
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setOptimisticToggles((p) => ({ ...p, setStatusBarDisabled: false }));
+                    await onExecuteCommand('Restore Status Bar & Quick Settings', 'dpm_execute', { method: 'setStatusBarDisabled', params: { enabled: false, value: false } }, false, true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+                >
+                  Restore Status Bar &amp; Quick Settings
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setOptimisticToggles((p) => ({ ...p, setKeyguardDisabled: false }));
+                    await onExecuteCommand('Re-Enable Lockscreen Keyguard', 'dpm_execute', { method: 'setKeyguardDisabled', params: { enabled: false, value: false } }, false, true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-medium"
+                >
+                  Re-Enable Keyguard
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    setOptimisticToggles((p) => ({ ...p, setStatusBarDisabled: false, setKeyguardDisabled: false, setCameraDisabled: false, setScreenCaptureDisabled: false }));
+                    await onExecuteCommand('Unlock All UI Locks', 'dpm_execute', { method: 'restoreUiAndRestrictions', params: { clear_restrictions: false } }, false, true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium"
+                >
+                  Restore All UI Locks
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Category Filter Chips */}
           <div className="flex flex-wrap gap-1.5">
             {DPM_CATEGORIES.map((c) => (
@@ -382,21 +437,41 @@ export const DynamicMdmPanel: React.FC<DynamicMdmPanelProps> = ({
                       {item.current_summary && <div className="text-[10px] font-mono text-sky-400 mt-1">Current: {item.current_summary}</div>}
                     </div>
 
-                    {item.kind === 'toggle' && (
-                      <button
-                        type="button"
-                        disabled={!item.supported || busyAction !== null}
-                        onClick={() => triggerItem('dpm', item, { ...(item.params || {}), enabled: !item.current_value })}
-                        className={`px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 shrink-0 transition ${
-                          item.current_value
-                            ? 'bg-emerald-600/25 border border-emerald-500/50 text-emerald-300'
-                            : 'bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700'
-                        }`}
-                      >
-                        {item.current_value ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                        {item.current_value ? 'ACTIVE' : 'OFF'}
-                      </button>
-                    )}
+                    {item.kind === 'toggle' && (() => {
+                      const effectiveVal = Object.prototype.hasOwnProperty.call(optimisticToggles, item.id)
+                        ? optimisticToggles[item.id]
+                        : !!item.current_value;
+                      return (
+                        <div className="inline-flex rounded-lg overflow-hidden border border-slate-700 shrink-0">
+                          <button
+                            type="button"
+                            disabled={!item.supported || busyAction !== null}
+                            onClick={() => triggerItem('dpm', item, { ...(item.params || {}), enabled: true, value: true })}
+                            title="Explicitly turn ON / Enable policy"
+                            className={`px-2.5 py-1.5 font-semibold flex items-center gap-1 transition ${
+                              effectiveVal
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                            }`}
+                          >
+                            <Lock className="w-3 h-3" /> ON
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!item.supported || busyAction !== null}
+                            onClick={() => triggerItem('dpm', item, { ...(item.params || {}), enabled: false, value: false })}
+                            title="Explicitly turn OFF / Restore default"
+                            className={`px-2.5 py-1.5 font-semibold flex items-center gap-1 border-l border-slate-700 transition ${
+                              !effectiveVal
+                                ? 'bg-slate-700 text-white'
+                                : 'bg-slate-900 text-slate-400 hover:bg-red-950/60 hover:text-red-200'
+                            }`}
+                          >
+                            <Unlock className="w-3 h-3" /> OFF
+                          </button>
+                        </div>
+                      );
+                    })()}
 
                     {item.kind === 'action' && (
                       <button

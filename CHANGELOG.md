@@ -2,6 +2,14 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.5.2] - 2026-12-30
+
+### Fixed
+- **Fixed Irreversible Status Bar, Keyguard & Location DPM Toggles (`DpmPolicyEngine.kt`, `AegisPrefs.kt`, `DynamicMdmPanel.tsx`, `DeviceDetailPage.tsx`)**:
+  - Persisted real Device Owner state for `setStatusBarDisabled` and `setKeyguardDisabled` in `AegisPrefs` and queried real live OS GPS state (`LocationManager.isLocationEnabled`) for `setLocationEnabled` instead of returning hardcoded default booleans.
+  - Upgraded every DPM toggle in the Web & Mobile Admin panel to explicit two-state **`ON` / `OFF`** segmented buttons (both always clickable so even older clients can be immediately reversed/unlocked without getting stuck) with instant visual feedback and automatic catalog resync on command completion.
+  - Added a 1-click **Emergency Quick Recovery Bar** (`Restore Status Bar & Quick Settings`, `Re-Enable Keyguard`, `Unlock All UI & Restrictions`) in both the Admin Panel and the Android Client's local `CONTROL` tab, and ensured `releaseDeviceOwner` restores status bar & keyguard cleanly.
+
 ## [1.5.1] - 2026-12-27
 
 ### Changed

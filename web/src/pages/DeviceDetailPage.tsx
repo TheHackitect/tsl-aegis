@@ -199,6 +199,15 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   };
 
   const consumeStructuredResult = (cmdType: string, stdout: string, stderr: string) => {
+    if (cmdType === 'dpm_execute') {
+      if (stderr && !stdout) {
+        flash(`DPM failed: ${stderr}`, 'err');
+      } else {
+        flash(stdout || 'DPM policy updated.', 'ok');
+      }
+      dispatchCommand('Sync DPM State', 'dpm_catalog', {}, false, true);
+      return;
+    }
     if (stderr && !stdout) {
       flash(`${cmdType} error: ${stderr}`, 'err');
       return;

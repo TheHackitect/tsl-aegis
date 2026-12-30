@@ -307,6 +307,11 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
                     put("lock_usb_transfer", false)
                 }
                 applyToggleLocks(context, clearAll)
+                runCatching { dpm.setStatusBarDisabled(admin, false) }
+                runCatching { dpm.setKeyguardDisabled(admin, false) }
+                val prefs = site.tslweb.aegis.client.core.AegisPrefs(context)
+                prefs.dpmStatusBarDisabled = false
+                prefs.dpmKeyguardDisabled = false
                 dpm.clearDeviceOwnerApp(context.packageName)
                 true to "All toggle locks cleared and Device Owner released. You can now uninstall or migrate."
             } catch (e: Exception) {

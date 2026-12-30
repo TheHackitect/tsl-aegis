@@ -8,6 +8,7 @@ import android.app.admin.SystemUpdatePolicy
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.location.LocationManager
 import android.net.ProxyInfo
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
@@ -15,6 +16,7 @@ import android.net.wifi.WifiNetworkSuggestion
 import android.os.Build
 import android.os.UserHandle
 import android.os.UserManager
+import android.provider.Settings
 import android.util.Base64
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -170,19 +172,31 @@ object DpmPolicyEngine {
         }
 
         // 1. Hardware, Privacy & Core System Toggles
+        val prefs = AegisPrefs(context)
+        val liveLocationEnabled = runCatching {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && lm != null) {
+                lm.isLocationEnabled
+            } else {
+                Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE, 0) != Settings.Secure.LOCATION_MODE_OFF
+            }
+        }.getOrDefault(false)
+
         addToggle("setCameraDisabled", "hardware_privacy", "Disable All Cameras", "Disables front and rear cameras system-wide.", 21,
             if (isAdmin) runCatching { dpm.getCameraDisabled(admin) }.getOrDefault(false) else false)
         addToggle("setScreenCaptureDisabled", "hardware_privacy", "Disable Screenshots & Recording", "Blocks local screenshots and screen recording.", 21,
             if (isDo) runCatching { dpm.getScreenCaptureDisabled(admin) }.getOrDefault(false) else false)
-        addToggle("setStatusBarDisabled", "hardware_privacy", "Lock / Hide Status Bar & Quick Settings", "Prevents pulling down Quick Settings to toggle Wi-Fi/GPS/Airplane Mode!", 23, false, "sensitive")
-        addToggle("setKeyguardDisabled", "hardware_privacy", "Disable Lock Screen Keyguard", "Bypasses keyguard (Kiosk mode use).", 23, false, "sensitive")
+        addToggle("setStatusBarDisabled", "hardware_privacy", "Lock / Hide Status Bar & Quick Settings", "Prevents pulling down Quick Settings to toggle Wi-Fi/GPS/Airplane Mode! Fully reversible via OFF / Restore.", 23,
+            if (isDo) prefs.dpmStatusBarDisabled else false, "sensitive")
+        addToggle("setKeyguardDisabled", "hardware_privacy", "Disable Lock Screen Keyguard", "Bypasses keyguard (Kiosk mode use). Fully reversible via OFF.", 23,
+            if (isDo) prefs.dpmKeyguardDisabled else false, "sensitive")
         addToggle("setMasterVolumeMuted", "hardware_privacy", "Mute Master Volume", "Mutes all device audio output.", 21,
             if (isDo) runCatching { dpm.isMasterVolumeMuted(admin) }.getOrDefault(false) else false)
         addToggle("setBluetoothContactSharingDisabled", "hardware_privacy", "Disable Bluetooth Contact Sharing", "Blocks sharing contacts over Bluetooth car/headset kits.", 23,
             if (isDo) runCatching { dpm.getBluetoothContactSharingDisabled(admin) }.getOrDefault(false) else false)
         addToggle("setBackupServiceEnabled", "hardware_privacy", "Cloud Backup Service Enabled", "Enable/disable Android cloud backup service.", 26,
             if (isDo) runCatching { dpm.isBackupServiceEnabled(admin) }.getOrDefault(false) else false)
-        addToggle("setLocationEnabled", "hardware_privacy", "System Location (GPS) Enabled", "Remotely turns system GPS ON or OFF.", 26, true)
+        addToggle("setLocationEnabled", "hardware_privacy", "System Location (GPS) Enabled", "Remotely turns system GPS ON or OFF.", 26, liveLocationEnabled)
         addToggle("setAutoTimeEnabled", "hardware_privacy", "Enforce Automatic Network Time", "Prevents manual clock rollback.", 30,
             if (isDo && sdk >= 30) runCatching { dpm.getAutoTimeEnabled(admin) }.getOrDefault(true) else true)
         addToggle("setAutoTimeZoneEnabled", "hardware_privacy", "Enforce Automatic Time Zone", "Locks timezone to network-provided zone.", 30,
@@ -215,10 +229,14 @@ object DpmPolicyEngine {
             )
         }
 
-        // 3. Anti-Theft One-Click Fortress Preset & Key Hardware Policies
+        // 3. Anti-Theft One-Click Fortress Preset & Emergency Restore
         addForm("applyAntiTheftFortress", "anti_tamper", "Activate Maximum Anti-Theft Fortress",
             "Applies strongest legitimate Device Owner hardening: locks GPS ON, blocks Factory Reset, Safe Boot, Airplane Mode, Wi-Fi/Data tampering, USB transfer, ADB, Uninstall, Account changes, User Switch, and enables Security Logging.",
             26, emptyList(), "sensitive")
+
+        addForm("restoreUiAndRestrictions", "anti_tamper", "Emergency Restore: Unlock Status Bar, Keyguard & All UI Locks",
+            "Immediately restores Status Bar & Quick Settings, re-enables Lockscreen Keyguard, restores Camera/Screenshots/Volume, and optionally clears all active User Restrictions.",
+            23, listOf(field("clear_restrictions", "Also Clear All User Restrictions", "boolean", "", false)), "normal")
 
         addForm("setFactoryResetProtectionPolicy", "anti_tamper", "Factory Reset Protection (FRP) Accounts",
             "Bind authorized Google Account IDs so even a bootloader/recovery reset locks the thief out permanently (Android 11+).",
@@ -540,12 +558,32 @@ object DpmPolicyEngine {
                 "setStatusBarDisabled" -> {
                     val v = params.optBoolean("enabled", params.optBoolean("value", false))
                     val ok = dpm.setStatusBarDisabled(admin, v)
+                    if (ok) AegisPrefs(context).dpmStatusBarDisabled = v
                     ok to "Status bar & Quick Settings ${if (v) "LOCKED/HIDDEN" else "RESTORED"}."
                 }
                 "setKeyguardDisabled" -> {
                     val v = params.optBoolean("enabled", params.optBoolean("value", false))
                     val ok = dpm.setKeyguardDisabled(admin, v)
+                    if (ok) AegisPrefs(context).dpmKeyguardDisabled = v
                     ok to "Keyguard ${if (v) "DISABLED" else "ENABLED"}."
+                }
+                "restoreUiAndRestrictions" -> {
+                    runCatching { dpm.setStatusBarDisabled(admin, false) }
+                    runCatching { dpm.setKeyguardDisabled(admin, false) }
+                    runCatching { dpm.setCameraDisabled(admin, false) }
+                    runCatching { dpm.setScreenCaptureDisabled(admin, false) }
+                    runCatching { dpm.setMasterVolumeMuted(admin, false) }
+                    runCatching { dpm.setKeyguardDisabledFeatures(admin, DevicePolicyManager.KEYGUARD_DISABLE_FEATURES_NONE) }
+                    val prefs = AegisPrefs(context)
+                    prefs.dpmStatusBarDisabled = false
+                    prefs.dpmKeyguardDisabled = false
+                    var cleared = 0
+                    if (params.optBoolean("clear_restrictions", false)) {
+                        for (r in userRestrictionSpecs) {
+                            runCatching { dpm.clearUserRestriction(admin, r.key); cleared++ }
+                        }
+                    }
+                    true to "Status bar, Quick Settings, keyguard, camera, screenshots & audio RESTORED${if (cleared > 0) " ($cleared restrictions cleared)" else ""}."
                 }
                 "setMasterVolumeMuted" -> {
                     val v = params.optBoolean("enabled", params.optBoolean("value", false))

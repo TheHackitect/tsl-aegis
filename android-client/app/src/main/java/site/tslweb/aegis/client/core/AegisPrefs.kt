@@ -156,6 +156,14 @@ class AegisPrefs(context: Context) {
         get() = prefs.getLong("lock_last_unlock_ms", 0L)
         set(v) = prefs.edit().putLong("lock_last_unlock_ms", v).apply()
 
+    var dpmStatusBarDisabled: Boolean
+        get() = prefs.getBoolean("dpm_status_bar_disabled", false)
+        set(v) = prefs.edit().putBoolean("dpm_status_bar_disabled", v).apply()
+
+    var dpmKeyguardDisabled: Boolean
+        get() = prefs.getBoolean("dpm_keyguard_disabled", false)
+        set(v) = prefs.edit().putBoolean("dpm_keyguard_disabled", v).apply()
+
     val isEnrolled: Boolean
         get() = serverUrl.isNotEmpty() && deviceId.isNotEmpty() && deviceSecret.isNotEmpty()
 

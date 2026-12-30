@@ -645,6 +645,11 @@ class MainActivity : AppCompatActivity() {
             showBanner(msg, ok)
             refreshAll(force = true)
         }
+        addControlBtn(doCard, "Restore Status Bar, Quick Settings & UI Locks", "#0284C7") {
+            val (ok, msg) = DpmPolicyEngine.executeMethod(this, "restoreUiAndRestrictions", JSONObject().put("clear_restrictions", false))
+            showBanner(msg, ok)
+            refreshAll(force = true)
+        }
         addControlBtn(doCard, "Release Device Owner (Safe Uninstall / Migration)", "#7F1D1D") {
             confirmReleaseDeviceOwner()
         }
