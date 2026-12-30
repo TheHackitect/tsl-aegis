@@ -1841,7 +1841,8 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
                 { key: 'lock_safe_boot', label: 'Block Safe Boot' },
                 { key: 'lock_uninstall', label: 'Block App Uninstall' },
                 { key: 'lock_usb_transfer', label: 'Block USB File Transfer' },
-                { key: 'lock_add_user', label: 'Block Adding Users' },
+                { key: 'lock_modify_accounts', label: 'Block Gmail / Google Account Changes' },
+                { key: 'lock_add_user', label: 'Block Adding OS User Profiles' },
               ].map((item) => {
                 const active = !!locks[item.key];
                 return (

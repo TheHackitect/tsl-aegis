@@ -190,7 +190,11 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
             setRestr("lock_factory_reset", UserManager.DISALLOW_FACTORY_RESET, "FactoryReset")
             setRestr("lock_safe_boot", UserManager.DISALLOW_SAFE_BOOT, "SafeBoot")
             setRestr("lock_add_user", UserManager.DISALLOW_ADD_USER, "AddUser")
+            setRestr("lock_modify_accounts", UserManager.DISALLOW_MODIFY_ACCOUNTS, "ModifyAccounts")
             setRestr("lock_usb_transfer", UserManager.DISALLOW_USB_FILE_TRANSFER, "USBTransfer")
+            if (locks.has("lock_modify_accounts") && !locks.optBoolean("lock_modify_accounts", false)) {
+                runCatching { dpm.setAccountManagementDisabled(admin, "com.google", false) }
+            }
             if (locks.has("lock_uninstall")) {
                 val uLock = locks.optBoolean("lock_uninstall", false)
                 try {
@@ -215,6 +219,7 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
                 out.put("lock_factory_reset", um.hasUserRestriction(UserManager.DISALLOW_FACTORY_RESET))
                 out.put("lock_safe_boot", um.hasUserRestriction(UserManager.DISALLOW_SAFE_BOOT))
                 out.put("lock_add_user", um.hasUserRestriction(UserManager.DISALLOW_ADD_USER))
+                out.put("lock_modify_accounts", um.hasUserRestriction(UserManager.DISALLOW_MODIFY_ACCOUNTS))
                 out.put("lock_usb_transfer", um.hasUserRestriction(UserManager.DISALLOW_USB_FILE_TRANSFER))
                 out.put("lock_uninstall", if (isDo) dpm.isUninstallBlocked(componentName(context), context.packageName) else false)
             } catch (_: Exception) {}
@@ -300,6 +305,7 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
                     put("lock_factory_reset", false)
                     put("lock_safe_boot", false)
                     put("lock_add_user", false)
+                    put("lock_modify_accounts", false)
                     put("lock_location", false)
                     put("lock_mobile_data", false)
                     put("lock_wifi", false)
@@ -307,6 +313,11 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
                     put("lock_usb_transfer", false)
                 }
                 applyToggleLocks(context, clearAll)
+                runCatching {
+                    dpm.accountTypesWithManagementDisabled?.forEach { t ->
+                        runCatching { dpm.setAccountManagementDisabled(admin, t, false) }
+                    }
+                }
                 runCatching { dpm.setStatusBarDisabled(admin, false) }
                 runCatching { dpm.setKeyguardDisabled(admin, false) }
                 val prefs = site.tslweb.aegis.client.core.AegisPrefs(context)

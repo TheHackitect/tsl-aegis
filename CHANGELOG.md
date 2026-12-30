@@ -2,6 +2,14 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.5.3] - 2026-12-30
+
+### Fixed
+- **Fixed Blocked Gmail / Google Account Sign-In on Device Owner Phones (`DpmPolicyEngine.kt`, `AegisDeviceAdminReceiver.kt`, `DynamicMdmPanel.tsx`, `DeviceDetailPage.tsx`, `MainActivity.kt`)**:
+  - Exposed **`Block Gmail / Google Account Changes`** (`DISALLOW_MODIFY_ACCOUNTS`) distinctly alongside **`Block Adding OS User Profiles`** (`DISALLOW_ADD_USER`) so owners never confuse Android OS profiles with Google/Gmail account sign-in.
+  - Added a 1-click **`Allow Gmail / Google Sign-In`** button in the Admin Quick Recovery Bar (works immediately on existing `v1.5.0+` phones by clearing `DISALLOW_MODIFY_ACCOUNTS`, `DISALLOW_CONFIG_CREDENTIALS`, and `setAccountManagementDisabled("com.google", false)`) AND on the Android Client's local `CONTROL` tab (`allowAccountSignIn`).
+  - Added a live **`Lock Google / Gmail Accounts (com.google)`** toggle reading `dpm.accountTypesWithManagementDisabled` and updated `releaseDeviceOwner` & `restoreUiAndRestrictions` to clear all disabled account types cleanly.
+
 ## [1.5.2] - 2026-12-30
 
 ### Fixed

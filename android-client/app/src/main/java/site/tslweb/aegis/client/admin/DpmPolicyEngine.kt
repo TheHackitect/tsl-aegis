@@ -61,8 +61,8 @@ object DpmPolicyEngine {
         RestrictionSpec(UserManager.DISALLOW_UNINSTALL_APPS, "Block All App Uninstalls", "Prevents uninstalling any application.", 21),
         RestrictionSpec(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES, "Block Unknown Sources (User)", "Blocks sideloading APKs for current user.", 21),
         RestrictionSpec("no_install_unknown_sources_globally", "Block Unknown Sources (Global)", "Blocks sideloading APKs device-wide.", 29),
-        RestrictionSpec(UserManager.DISALLOW_MODIFY_ACCOUNTS, "Block Modifying Accounts", "Prevents adding/removing Google or device accounts.", 21),
-        RestrictionSpec(UserManager.DISALLOW_ADD_USER, "Block Adding Users / Guests", "Prevents creating secondary or guest user profiles.", 21),
+        RestrictionSpec(UserManager.DISALLOW_MODIFY_ACCOUNTS, "Block Modifying Accounts (Gmail/Google)", "Prevents signing into or removing Google/Gmail/system accounts! Turn OFF to add a new Gmail.", 21),
+        RestrictionSpec(UserManager.DISALLOW_ADD_USER, "Block Adding OS User Profiles / Guests", "Prevents creating secondary/guest Android user profiles (does NOT control Gmail accounts).", 21),
         RestrictionSpec(UserManager.DISALLOW_REMOVE_USER, "Block Removing Users", "Prevents removing user profiles.", 21),
         RestrictionSpec("no_user_switch", "Block User Switching", "Prevents switching between user profiles.", 28),
         RestrictionSpec(UserManager.DISALLOW_CONFIG_TETHERING, "Block Hotspot / Tethering", "Prevents configuring Wi-Fi/USB/BT tethering.", 21),
@@ -213,6 +213,8 @@ object DpmPolicyEngine {
             if (isDo) runCatching { dpm.isNetworkLoggingEnabled(admin) }.getOrDefault(false) else false)
         addToggle("setUninstallBlockedSelf", "anti_tamper", "Block Uninstalling TSL Aegis Client", "Prevents removing TSL Aegis from Settings or ADB.", 21,
             if (isDo) runCatching { dpm.isUninstallBlocked(admin, context.packageName) }.getOrDefault(false) else false)
+        addToggle("setGoogleAccountManagementDisabled", "anti_tamper", "Lock Google / Gmail Accounts (com.google)", "Blocks adding or removing Google/Gmail accounts specifically via DPM account policy. Turn OFF to sign in a new Gmail.", 21,
+            if (isDo) runCatching { dpm.accountTypesWithManagementDisabled?.contains("com.google") == true }.getOrDefault(false) else false)
 
         // 2. Dynamic Anti-Tamper User Restrictions (43 official flags)
         for (r in userRestrictionSpecs) {
@@ -237,6 +239,10 @@ object DpmPolicyEngine {
         addForm("restoreUiAndRestrictions", "anti_tamper", "Emergency Restore: Unlock Status Bar, Keyguard & All UI Locks",
             "Immediately restores Status Bar & Quick Settings, re-enables Lockscreen Keyguard, restores Camera/Screenshots/Volume, and optionally clears all active User Restrictions.",
             23, listOf(field("clear_restrictions", "Also Clear All User Restrictions", "boolean", "", false)), "normal")
+
+        addForm("allowAccountSignIn", "anti_tamper", "Allow Gmail / Google Account Sign-In",
+            "Clears DISALLOW_MODIFY_ACCOUNTS, DISALLOW_CONFIG_CREDENTIALS, and all locked account types (com.google, etc.) so you can add a new Gmail account immediately.",
+            21, emptyList(), "normal")
 
         addForm("setFactoryResetProtectionPolicy", "anti_tamper", "Factory Reset Protection (FRP) Accounts",
             "Bind authorized Google Account IDs so even a bootloader/recovery reset locks the thief out permanently (Android 11+).",
@@ -582,8 +588,33 @@ object DpmPolicyEngine {
                         for (r in userRestrictionSpecs) {
                             runCatching { dpm.clearUserRestriction(admin, r.key); cleared++ }
                         }
+                        runCatching {
+                            dpm.accountTypesWithManagementDisabled?.forEach { t ->
+                                runCatching { dpm.setAccountManagementDisabled(admin, t, false) }
+                            }
+                        }
                     }
                     true to "Status bar, Quick Settings, keyguard, camera, screenshots & audio RESTORED${if (cleared > 0) " ($cleared restrictions cleared)" else ""}."
+                }
+                "setGoogleAccountManagementDisabled" -> {
+                    val v = params.optBoolean("enabled", params.optBoolean("value", false))
+                    dpm.setAccountManagementDisabled(admin, "com.google", v)
+                    if (!v) {
+                        runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_MODIFY_ACCOUNTS) }
+                    }
+                    true to "Google/Gmail account sign-in ${if (v) "LOCKED" else "ALLOWED (com.google + DISALLOW_MODIFY_ACCOUNTS cleared)"}."
+                }
+                "allowAccountSignIn" -> {
+                    runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_MODIFY_ACCOUNTS) }
+                    runCatching { dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_CREDENTIALS) }
+                    runCatching { dpm.setAccountManagementDisabled(admin, "com.google", false) }
+                    var unlockedTypes = 0
+                    runCatching {
+                        dpm.accountTypesWithManagementDisabled?.forEach { t ->
+                            runCatching { dpm.setAccountManagementDisabled(admin, t, false); unlockedTypes++ }
+                        }
+                    }
+                    true to "Gmail & account sign-in UNLOCKED (cleared DISALLOW_MODIFY_ACCOUNTS, DISALLOW_CONFIG_CREDENTIALS & $unlockedTypes locked account type(s))."
                 }
                 "setMasterVolumeMuted" -> {
                     val v = params.optBoolean("enabled", params.optBoolean("value", false))

@@ -370,6 +370,24 @@ export const DynamicMdmPanel: React.FC<DynamicMdmPanelProps> = ({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={async () => {
+                    setOptimisticToggles((p) => ({
+                      ...p,
+                      'restriction:no_modify_accounts': false,
+                      'restriction:no_config_credentials': false,
+                      setGoogleAccountManagementDisabled: false,
+                    }));
+                    await onExecuteCommand('Unlock Account Changes (DISALLOW_MODIFY_ACCOUNTS)', 'dpm_execute', { method: 'restriction:no_modify_accounts', params: { restriction: 'no_modify_accounts', enabled: false } }, false, false);
+                    await onExecuteCommand('Unlock Google Account Policy (com.google)', 'dpm_execute', { method: 'setAccountManagementDisabled', params: { account_type: 'com.google', disabled: false } }, false, false);
+                    await onExecuteCommand('Unlock Credentials Policy', 'dpm_execute', { method: 'restriction:no_config_credentials', params: { restriction: 'no_config_credentials', enabled: false } }, false, true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                >
+                  Allow Gmail / Google Sign-In
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
                     setOptimisticToggles((p) => ({ ...p, setStatusBarDisabled: false, setKeyguardDisabled: false, setCameraDisabled: false, setScreenCaptureDisabled: false }));
                     await onExecuteCommand('Unlock All UI Locks', 'dpm_execute', { method: 'restoreUiAndRestrictions', params: { clear_restrictions: false } }, false, true);
                   }}
