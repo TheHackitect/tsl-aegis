@@ -133,11 +133,16 @@ object AppUpdater {
         }
     }
 
-    fun downloadAndSelfUpdate(context: Context, customUrl: String = ""): Pair<Boolean, String> {
+    fun downloadAndSelfUpdate(
+        context: Context,
+        customUrl: String = "",
+        force: Boolean = false,
+        onBeforeCommit: ((String) -> Unit)? = null
+    ): Pair<Boolean, String> {
         val targetUrl = if (customUrl.isNotBlank()) customUrl else {
             val info = checkLatestUpdate(context).getOrElse { return false to "Update check failed: ${it.message}" }
-            if (!info.updateAvailable && info.apkUrl.isBlank()) {
-                return true to "Already up to date (v${info.currentVersion}, latest v${info.latestVersion})."
+            if (!force && !info.updateAvailable) {
+                return true to "Already up to date (installed v${info.currentVersion}, latest v${info.latestVersion})."
             }
             if (info.apkUrl.isBlank()) return false to "No client APK asset found on latest release (${info.tagName})."
             info.apkUrl
@@ -158,21 +163,30 @@ object AppUpdater {
         }
 
         // Verify downloaded APK matches our package ID & release signing certificate before installing!
-        val (sigOk, sigMsg) = verifyApkMatchesCurrentApp(context, apkFile)
+        val (sigOk, sigMsg, archiveVersion) = verifyApkMatchesCurrentApp(context, apkFile)
         if (!sigOk) {
             apkFile.delete()
             return false to "Update aborted for security: $sigMsg"
         }
 
+        if (!force && archiveVersion.isNotBlank() && !isNewerVersion(archiveVersion, BuildConfig.VERSION_NAME)) {
+            apkFile.delete()
+            return true to "Already up to date (installed v${BuildConfig.VERSION_NAME}, release v$archiveVersion)."
+        }
+
         // Tier 1: Silent Device Owner PackageInstaller.Session (zero prompt, preserves Device Owner & accounts!)
         if (site.tslweb.aegis.client.admin.AegisDeviceAdminReceiver.isDeviceOwner(context)) {
+            val commitMsg = "Silent Device Owner self-update committed ($sigMsg). App restarting automatically..."
+            onBeforeCommit?.invoke(commitMsg)
             if (DpmPolicyEngine.installApkSilentPackageInstaller(context, apkFile)) {
-                return true to "Silent Device Owner self-update committed ($sigMsg). App will restart automatically."
+                return true to commitMsg
             }
         }
 
         // Tier 2: Root silent `pm install -r`
         if (RootInspector.detectRootStatus(allowSuProbe = false) == "rooted" || RootInspector.hasSuBinary()) {
+            val commitMsg = "Root silent in-place self-update executing ($sigMsg). App restarting automatically..."
+            onBeforeCommit?.invoke(commitMsg)
             val tmpTarget = "/data/local/tmp/aegis_self_update.apk"
             val copyRes = RootInspector.runCommand(
                 "cp ${RootInspector.shellQuote(apkFile.absolutePath)} $tmpTarget && chmod 644 $tmpTarget && pm install -r $tmpTarget; RC=\$?; rm -f $tmpTarget; exit \$RC",
@@ -199,24 +213,25 @@ object AppUpdater {
     }
 
     @Suppress("DEPRECATION")
-    private fun verifyApkMatchesCurrentApp(context: Context, apkFile: File): Pair<Boolean, String> {
+    private fun verifyApkMatchesCurrentApp(context: Context, apkFile: File): Triple<Boolean, String, String> {
         return try {
             val pm = context.packageManager
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
             val archiveInfo: PackageInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-                ?: return false to "Invalid APK archive"
+                ?: return Triple(false, "Invalid APK archive", "")
             if (archiveInfo.packageName != context.packageName) {
-                return false to "Package mismatch (${archiveInfo.packageName} != ${context.packageName})"
+                return Triple(false, "Package mismatch (${archiveInfo.packageName} != ${context.packageName})", "")
             }
             val currentInfo = pm.getPackageInfo(context.packageName, flags)
             val curSha = firstSignerSha256(currentInfo)
             val newSha = firstSignerSha256(archiveInfo)
             if (curSha.isNotEmpty() && newSha.isNotEmpty() && curSha != newSha) {
-                return false to "Signing certificate mismatch! Refusing untrusted APK."
+                return Triple(false, "Signing certificate mismatch! Refusing untrusted APK.", "")
             }
-            true to "v${archiveInfo.versionName} (verified signature)"
+            val ver = archiveInfo.versionName ?: ""
+            Triple(true, "v$ver (verified signature)", ver)
         } catch (e: Exception) {
-            false to "APK verification error: ${e.message}"
+            Triple(false, "APK verification error: ${e.message}", "")
         }
     }
 

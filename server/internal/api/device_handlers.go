@@ -361,36 +361,181 @@ func (s *Server) handleRemoteLock(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 	c := getClaims(r)
 	var req struct {
-		DeviceIDs []string `json:"device_ids"`
-		Action    string   `json:"action"` // ping | sync_telemetry | assign_group
-		GroupID   string   `json:"group_id"`
+		DeviceIDs  []string `json:"device_ids"`
+		Action     string   `json:"action"` // ping | sync_telemetry | assign_group | self_update | check_update
+		GroupID    string   `json:"group_id"`
+		AllDevices bool     `json:"all_devices"`
+		OnlineOnly bool     `json:"online_only"`
+		Platform   string   `json:"platform"`
+		ApkURL     string   `json:"apk_url"`
+		Force      bool     `json:"force"`
 	}
-	if err := readJSON(r, &req); err != nil || len(req.DeviceIDs) == 0 {
-		writeError(w, http.StatusBadRequest, "device_ids and action are required")
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	allowed := map[string]bool{"ping": true, "sync_telemetry": true, "assign_group": true}
+	if len(req.DeviceIDs) == 0 && !req.AllDevices {
+		writeError(w, http.StatusBadRequest, "device_ids (or all_devices=true) and action are required")
+		return
+	}
+	allowed := map[string]bool{
+		"ping":           true,
+		"sync_telemetry": true,
+		"assign_group":   true,
+		"self_update":    true,
+		"check_update":   true,
+	}
 	if !allowed[req.Action] {
-		writeError(w, http.StatusBadRequest, "only non-destructive bulk actions (ping, sync_telemetry, assign_group) are permitted")
+		writeError(w, http.StatusBadRequest, "only non-destructive bulk actions (ping, sync_telemetry, assign_group, self_update, check_update) are permitted")
 		return
 	}
-	count := 0
-	for _, devID := range req.DeviceIDs {
-		d, err := s.store.GetDevice(devID)
-		if err != nil || d.Revoked {
-			continue
+
+	var targets []storage.Device
+	if req.AllDevices {
+		all, err := s.store.ListDevices(false)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load devices")
+			return
 		}
+		for _, d := range all {
+			if d.Revoked {
+				continue
+			}
+			if req.Platform != "" && !strings.EqualFold(d.Platform, req.Platform) {
+				continue
+			}
+			if req.OnlineOnly && !s.isDeviceOnline(&d) {
+				continue
+			}
+			targets = append(targets, d)
+		}
+	} else {
+		seen := make(map[string]bool, len(req.DeviceIDs))
+		for _, devID := range req.DeviceIDs {
+			if seen[devID] {
+				continue
+			}
+			seen[devID] = true
+			d, err := s.store.GetDevice(devID)
+			if err != nil || d.Revoked {
+				continue
+			}
+			if req.Platform != "" && !strings.EqualFold(d.Platform, req.Platform) {
+				continue
+			}
+			if req.OnlineOnly && !s.isDeviceOnline(d) {
+				continue
+			}
+			targets = append(targets, *d)
+		}
+	}
+
+	targetVersion := ""
+	resolvedApkURL := strings.TrimSpace(req.ApkURL)
+	if req.Action == "self_update" && resolvedApkURL == "" {
+		rel := s.resolveLatestRelease(false)
+		if v, ok := rel["version"].(string); ok {
+			targetVersion = v
+		}
+		if u, ok := rel["client_apk_url"].(string); ok {
+			resolvedApkURL = u
+		}
+	}
+
+	type bulkDeviceResult struct {
+		DeviceID       string `json:"device_id"`
+		Name           string `json:"name"`
+		Platform       string `json:"platform"`
+		CurrentVersion string `json:"current_version"`
+		Online         bool   `json:"online"`
+		Delivered      bool   `json:"delivered"`
+		CommandID      string `json:"command_id,omitempty"`
+		SkippedReason  string `json:"skipped_reason,omitempty"`
+	}
+
+	results := make([]bulkDeviceResult, 0, len(targets))
+	count := 0
+	deliveredLive := 0
+	queuedOffline := 0
+	skipped := 0
+
+	for _, d := range targets {
+		online := s.isDeviceOnline(&d)
 		if req.Action == "assign_group" {
 			_ = s.store.UpdateDeviceMeta(d.ID, d.Name, req.GroupID, d.Labels, "")
-		} else {
-			cmd := &storage.Command{DeviceID: d.ID, IssuedBy: c.UserID, ActorEmail: c.Email, Type: req.Action, PayloadJSON: "{}"}
-			_ = s.store.CreateCommand(cmd)
-			s.hub.SendToDevice(d.ID, "command.dispatch", "", cmd)
+			count++
+			results = append(results, bulkDeviceResult{
+				DeviceID: d.ID, Name: d.Name, Platform: d.Platform, CurrentVersion: d.AppVersion, Online: online, Delivered: true,
+			})
+			continue
 		}
+
+		if (req.Action == "self_update" || req.Action == "check_update") && d.Platform != "android" {
+			skipped++
+			results = append(results, bulkDeviceResult{
+				DeviceID: d.ID, Name: d.Name, Platform: d.Platform, CurrentVersion: d.AppVersion, Online: online,
+				SkippedReason: "Desktop/PC agent updates via platform package installer",
+			})
+			continue
+		}
+
+		payloadStr := "{}"
+		if req.Action == "self_update" {
+			pBytes, _ := json.Marshal(map[string]any{
+				"apk_url": resolvedApkURL,
+				"force":   req.Force,
+			})
+			payloadStr = string(pBytes)
+		}
+
+		cmd := &storage.Command{
+			DeviceID:    d.ID,
+			IssuedBy:    c.UserID,
+			ActorEmail:  c.Email,
+			Type:        req.Action,
+			PayloadJSON: payloadStr,
+			Status:      "queued",
+		}
+		if err := s.store.CreateCommand(cmd); err != nil {
+			skipped++
+			results = append(results, bulkDeviceResult{
+				DeviceID: d.ID, Name: d.Name, Platform: d.Platform, CurrentVersion: d.AppVersion, Online: online,
+				SkippedReason: "Failed to queue command",
+			})
+			continue
+		}
+		delivered := s.hub.SendToDevice(d.ID, "command.dispatch", "", cmd)
 		count++
+		if delivered {
+			deliveredLive++
+		} else {
+			queuedOffline++
+		}
+		results = append(results, bulkDeviceResult{
+			DeviceID: d.ID, Name: d.Name, Platform: d.Platform, CurrentVersion: d.AppVersion,
+			Online: online, Delivered: delivered, CommandID: cmd.ID,
+		})
 	}
-	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.bulk_"+req.Action, "fleet", strconv.Itoa(count), clientIP(r), req)
-	writeJSON(w, http.StatusOK, map[string]any{"processed": count})
+
+	_ = s.store.AppendAudit(c.UserID, c.Email, c.Role, "device.bulk_"+req.Action, "fleet", strconv.Itoa(count), clientIP(r), map[string]any{
+		"processed":      count,
+		"delivered_live": deliveredLive,
+		"queued_offline": queuedOffline,
+		"skipped":        skipped,
+		"all_devices":    req.AllDevices,
+		"online_only":    req.OnlineOnly,
+		"force":          req.Force,
+		"target_version": targetVersion,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"processed":      count,
+		"delivered_live": deliveredLive,
+		"queued_offline": queuedOffline,
+		"skipped":        skipped,
+		"target_version": targetVersion,
+		"apk_url":        resolvedApkURL,
+		"results":        results,
+	})
 }
 
 // ---------------- Telemetry, Location & Geofences ----------------
@@ -582,15 +727,13 @@ func (s *Server) handleCreateCommand(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"command": cmd, "delivered": delivered})
 }
 
-// handleLatestRelease caches and proxies GitHub's latest release metadata for internal app self-updates.
-func (s *Server) handleLatestRelease(w http.ResponseWriter, r *http.Request) {
-	force := r.URL.Query().Get("force") == "true"
+// resolveLatestRelease caches and proxies GitHub's latest release metadata for internal app self-updates.
+func (s *Server) resolveLatestRelease(force bool) map[string]any {
 	s.updateCacheMu.Lock()
 	if !force && s.updateCache != nil && time.Since(s.updateCachedAt) < 5*time.Minute {
 		cached := s.updateCache
 		s.updateCacheMu.Unlock()
-		writeJSON(w, http.StatusOK, cached)
-		return
+		return cached
 	}
 	s.updateCacheMu.Unlock()
 
@@ -600,25 +743,23 @@ func (s *Server) handleLatestRelease(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("User-Agent", "TSL-Aegis-Server/"+config.AppVersion)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
+		return map[string]any{
 			"version":        config.AppVersion,
 			"tag_name":       "v" + config.AppVersion,
 			"server_version": config.AppVersion,
 			"source":         "local_fallback",
 			"error":          err.Error(),
-		})
-		return
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		writeJSON(w, http.StatusOK, map[string]any{
+		return map[string]any{
 			"version":        config.AppVersion,
 			"tag_name":       "v" + config.AppVersion,
 			"server_version": config.AppVersion,
 			"source":         "local_fallback",
 			"http_status":    resp.StatusCode,
-		})
-		return
+		}
 	}
 	var gh struct {
 		TagName     string `json:"tag_name"`
@@ -633,8 +774,13 @@ func (s *Server) handleLatestRelease(w http.ResponseWriter, r *http.Request) {
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&gh); err != nil {
-		writeError(w, http.StatusBadGateway, "failed to parse GitHub release metadata")
-		return
+		return map[string]any{
+			"version":        config.AppVersion,
+			"tag_name":       "v" + config.AppVersion,
+			"server_version": config.AppVersion,
+			"source":         "local_fallback",
+			"error":          "failed to parse GitHub release metadata",
+		}
 	}
 	ver := strings.TrimPrefix(strings.TrimSpace(gh.TagName), "v")
 	var clientApkURL, adminApkURL string
@@ -676,7 +822,13 @@ func (s *Server) handleLatestRelease(w http.ResponseWriter, r *http.Request) {
 	s.updateCache = result
 	s.updateCachedAt = time.Now()
 	s.updateCacheMu.Unlock()
-	writeJSON(w, http.StatusOK, result)
+	return result
+}
+
+// handleLatestRelease caches and proxies GitHub's latest release metadata for internal app self-updates.
+func (s *Server) handleLatestRelease(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "true"
+	writeJSON(w, http.StatusOK, s.resolveLatestRelease(force))
 }
 
 func (s *Server) handleListRemoteSessions(w http.ResponseWriter, r *http.Request) {

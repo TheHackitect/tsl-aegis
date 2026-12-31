@@ -345,7 +345,26 @@ func TestEndToEndLifecycleSecurityAndRealtime(t *testing.T) {
 		t.Fatalf("app-lock verify failed: %d", resp.StatusCode)
 	}
 
-	// 13. Hot SQLite backup & restore test
+	// 13. Bulk self-update & flashlight command verification
+	resp, bulkRes := doJSON(t, "POST", ts.URL+"/api/v1/devices/bulk", accessToken, map[string]any{
+		"all_devices": true,
+		"platform":    "android",
+		"action":      "self_update",
+		"apk_url":     "https://github.com/TheHackitect/tsl-aegis/releases/latest/download/tsl-aegis-client.apk",
+	})
+	if resp.StatusCode != 200 || bulkRes["processed"].(float64) != 1 || bulkRes["delivered_live"].(float64) != 1 {
+		t.Fatalf("bulk self_update failed: %d %v", resp.StatusCode, bulkRes)
+	}
+	resp, torchRes := doJSON(t, "POST", ts.URL+"/api/v1/devices/"+deviceID+"/commands", accessToken, map[string]any{
+		"type": "toggle_flashlight", "payload": map[string]any{"enabled": true},
+	})
+	if resp.StatusCode != 201 || torchRes["delivered"] != true {
+		t.Fatalf("flashlight command failed: %d %v", resp.StatusCode, torchRes)
+	}
+
+	// 14. Hot SQLite backup & restore test
+	_ = devConn.Close()
+	time.Sleep(50 * time.Millisecond)
 	resp, bkBody := doJSON(t, "POST", ts.URL+"/api/v1/backups", accessToken, nil)
 	if resp.StatusCode != 201 {
 		t.Fatalf("backup failed: %d %v", resp.StatusCode, bkBody)

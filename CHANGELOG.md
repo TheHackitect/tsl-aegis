@@ -2,6 +2,21 @@
 
 All notable changes to **TSL Aegis** by **Thehackitect Solutions Limited** ([https://tslweb.site](https://tslweb.site)) are documented in this file.
 
+## [1.6.0] - 2026-12-31
+
+### Added / Upgraded
+- **Full Remote Storage & File Manager with Smart Lazy Loading, Previews & Full CRUD (`DeviceDataManager.kt`, `RemoteFileManager.tsx`, `AegisAgentService.kt`, `MainActivity.kt`)**:
+  - **Fixed "Only Directories Loading" on Android 11–15**: Declared `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` / `READ_MEDIA_AUDIO` (auto-granted via Device Owner), auto-healed `MANAGE_EXTERNAL_STORAGE` AppOps on rooted devices, merged `MediaStore` direct children when scoped storage is active on unrooted devices, and added a 1-tap **Grant All Files Access** button in both the Web File Manager and Android Client `CONTROL` tab (plus optional **Root FS** browsing for `/` and system directories on rooted devices).
+  - **Smart Lazy Loading & Mobile Data Saver**: Paginated directory loading (50 items/page with explicit **Load More**), live session byte-transfer counter, on-device search/type-filter/sort, and zero auto-fetched thumbnails.
+  - **Smart On-Demand Low-Bandwidth Previews**: Compressed downscaled JPEG image previews (720px Q65 saving up to 99% mobile data, plus optional HD mode), single-keyframe video thumbnails + duration/resolution, APK manifest inspection (app name, package, version), ZIP/JAR table-of-contents inspection (zero archive download), bounded UTF-8 text/code/JSON viewer + **Inline Editor**, audio metadata/player, and file properties with SHA-256 checksum & recursive folder sizing.
+  - **Full CRUD & File-Type Icons**: Appropriate color-coded icons for folders, images, videos, audio, PDFs/docs, spreadsheets, archives, APKs, code/logs, and databases; **Create Folder**, **Create Text/Config File**, **Upload File** (up to 10 MB; server JSON body limit bumped to 16 MB), **Inline Edit & Save**, **Rename**, **Multi-Select Copy / Move (Clipboard Paste)**, **Download**, and **Single / Bulk Delete** with protected system-path safeguards.
+- **Remote Flashlight / Torch Toggle & SOS Strobe (`TorchController.kt`, `AegisAgentService.kt`, `TelemetryCollector.kt`, `DeviceDetailPage.tsx`)**:
+  - Added real-time rear LED **Flashlight ON/OFF** toggle and **20s SOS Strobe** right alongside **Ring Alarm** and **Stop Alarm** in Universal Controls (works in background/screen-off on Android 6.0+ without camera permission, with live `CameraManager.TorchCallback` telemetry sync and header `LED ON` indicator).
+- **Remote Fleet & Selected-Device Silent OTA Self-Update (`device_handlers.go`, `App.tsx`, `AppUpdater.kt`, `DpmPolicyEngine.kt`, `PackageReplacedReceiver.kt`)**:
+  - Extended `POST /api/v1/devices/bulk` with `self_update` and `check_update` supporting `device_ids` (selected devices), `all_devices` + `online_only` (all online or full fleet), cached GitHub APK URL resolution, and per-device live dispatch status.
+  - Added a dedicated **Remote Fleet OTA Self-Update** command bar on the Devices page (`Check Release`, `Select All`, `Select Outdated`, `Update Selected`, `Update All Online`, `Update All Fleet`) with a real-time per-device progress panel and `Update → vX.Y.Z` badges.
+  - Hardened Android 14/15 silent Device Owner `PackageInstaller.Session` (`USER_ACTION_NOT_REQUIRED` + explicit component `Intent` for `FLAG_MUTABLE`) and added a pre-commit completion callback so self-updating devices report completion before process swap and never re-loop on reconnect.
+
 ## [1.5.3] - 2026-12-30
 
 ### Fixed

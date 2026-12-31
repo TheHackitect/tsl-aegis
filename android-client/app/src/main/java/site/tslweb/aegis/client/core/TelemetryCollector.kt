@@ -368,6 +368,10 @@ object TelemetryCollector {
             put("net_tx_kbps", Math.round(snap.netTxKbps * 10.0) / 10.0)
             put("net_rx_total_mb", Math.round(snap.netRxTotalMB * 10.0) / 10.0)
             put("net_tx_total_mb", Math.round(snap.netTxTotalMB * 10.0) / 10.0)
+            put("flashlight_on", site.tslweb.aegis.client.service.TorchController.isTorchOn)
+            put("flashlight_available", site.tslweb.aegis.client.service.TorchController.isTorchAvailable)
+            put("flashlight_strobe", site.tslweb.aegis.client.service.TorchController.isStrobeActive)
+            put("all_files_access", DeviceDataManager.hasAllFilesAccess())
             put("locks", AegisDeviceAdminReceiver.getActiveToggleLocks(context))
         }
 

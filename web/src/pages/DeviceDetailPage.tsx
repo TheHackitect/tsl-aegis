@@ -3,7 +3,7 @@ import {
   ArrowLeft, Lock, AlertTriangle, Terminal, Monitor, Camera, Mic, MicOff, MapPin, ShieldCheck, ShieldAlert,
   Send, RefreshCw, Ban, Trash2, Volume2, VolumeX, BellRing, BellOff, Wifi, Signal, RotateCw,
   Power, ChevronLeft, Home, Square, Download, Radio, Wrench, Phone, PhoneIncoming, PhoneOff, MessageSquare, Users,
-  FolderOpen, FileText, ArrowUpCircle, Keyboard, Activity, Clock, Shield, Unlock, Globe, StopCircle,
+  Keyboard, Activity, Clock, Shield, Unlock, Globe, StopCircle, Flashlight, FlashlightOff, Zap,
 } from 'lucide-react';
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid, Legend } from 'recharts';
 import { apiFetch, type AdminSocket } from '../api/client';
@@ -11,6 +11,7 @@ import type { Device, DeviceCommand, Geofence, LocationPoint, RemoteSession, Tel
 import { FleetMap } from '../components/FleetMap';
 import { PasswordInput } from '../components/PasswordInput';
 import { DynamicMdmPanel } from '../components/DynamicMdmPanel';
+import { RemoteFileManager } from '../components/RemoteFileManager';
 import { formatLastSeen, useNowTick } from '../utils/time';
 
 const SciFiSvgGauge: React.FC<{ label: string; pct: number; subtitle: string; color: string }> = ({ label, pct, subtitle, color }) => {
@@ -112,14 +113,13 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
   const [latestRelease, setLatestRelease] = useState<any>(null);
   const nowMs = useNowTick(5000);
 
-  // Storage, Accounts, App Usage state
-  const [storagePath, setStoragePath] = useState('/storage/emulated/0');
-  const [storageParent, setStorageParent] = useState('/storage/emulated/0');
-  const [storageEntries, setStorageEntries] = useState<any[]>([]);
+  // Accounts, App Usage & Flashlight live state
   const [accounts, setAccounts] = useState<any[]>([]);
   const [appUsage, setAppUsage] = useState<any[]>([]);
   const [usageGranted, setUsageGranted] = useState<boolean | null>(null);
   const [appSearch, setAppSearch] = useState('');
+  const [flashlightOn, setFlashlightOn] = useState(false);
+  const [flashlightStrobe, setFlashlightStrobe] = useState(false);
 
   // Device Owner Toggle Locks state
   const [locks, setLocks] = useState<Record<string, boolean>>({
@@ -235,26 +235,10 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
           setContacts(parsed.contacts || []);
           flash(`Loaded ${(parsed.contacts || []).length} contact(s).`, 'ok');
           break;
-        case 'storage_list':
-          setStoragePath(parsed.path || '/storage/emulated/0');
-          setStorageParent(parsed.parent || '/storage/emulated/0');
-          setStorageEntries(parsed.entries || []);
-          flash(`Opened ${parsed.path} (${(parsed.entries || []).length} items).`, 'ok');
-          break;
-        case 'storage_download':
-          if (parsed.content_base64 && parsed.name) {
-            const bin = atob(parsed.content_base64);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            const blob = new Blob([bytes]);
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = parsed.name;
-            a.click();
-            URL.revokeObjectURL(url);
-            flash(`Downloaded ${parsed.name} (${(parsed.size_bytes / 1024).toFixed(1)} KB).`, 'ok');
-          }
+        case 'toggle_flashlight':
+          if (typeof parsed.flashlight_on === 'boolean') setFlashlightOn(parsed.flashlight_on);
+          if (typeof parsed.flashlight_strobe === 'boolean') setFlashlightStrobe(parsed.flashlight_strobe);
+          flash(parsed.message || (parsed.flashlight_on ? 'Flashlight turned ON.' : 'Flashlight turned OFF.'), 'ok');
           break;
         case 'accounts_list':
           setAccounts(parsed.accounts || []);
@@ -321,6 +305,8 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
       try {
         const ex = JSON.parse(dRes.device.latest_telemetry?.extra_json || '{}');
         if (ex.locks && typeof ex.locks === 'object') setLocks((prev) => ({ ...prev, ...ex.locks }));
+        if (typeof ex.flashlight_on === 'boolean') setFlashlightOn(ex.flashlight_on);
+        if (typeof ex.flashlight_strobe === 'boolean') setFlashlightStrobe(ex.flashlight_strobe);
       } catch {}
       setTelemetry(tRes.telemetry || []);
       setLocations(lRes.locations || []);
@@ -345,6 +331,8 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
         try {
           const ex = JSON.parse(env.payload?.extra_json || '{}');
           if (ex.locks && typeof ex.locks === 'object') setLocks((prev) => ({ ...prev, ...ex.locks }));
+          if (typeof ex.flashlight_on === 'boolean') setFlashlightOn(ex.flashlight_on);
+          if (typeof ex.flashlight_strobe === 'boolean') setFlashlightStrobe(ex.flashlight_strobe);
         } catch {}
       } else if (env.type === 'device.location') {
         setLocations((prev) => [env.payload, ...prev].slice(0, 120));
@@ -774,6 +762,11 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               )}
               {device.lost_mode && (
                 <span className="px-2 py-0.5 text-xs rounded-full bg-red-500/20 text-red-400 font-semibold animate-pulse">LOST MODE</span>
+              )}
+              {flashlightOn && (
+                <span className="px-2 py-0.5 text-xs rounded-full bg-yellow-500/20 text-yellow-300 font-semibold flex items-center gap-1">
+                  <Flashlight className="w-3 h-3" /> LED ON
+                </span>
               )}
               {activeSessions.length > 0 && (
                 <button
@@ -1592,51 +1585,13 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
       {/* TAB 5: STORAGE FILE MANAGER, ACCOUNTS & APP USAGE */}
       {tab === 'data' && (
         <div className="space-y-5">
-          {/* Interactive Storage Browser */}
-          <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold flex items-center gap-2"><FolderOpen className="w-4 h-4 text-amber-400" /> Remote Storage & File Manager</h3>
-              <div className="flex flex-wrap gap-1.5">
-                <button onClick={() => dispatchCommand('Browse Storage', 'storage_list', { path: storageParent }, false, true)} className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 text-slate-200"><ArrowUpCircle className="w-3.5 h-3.5" /> Up</button>
-                <button onClick={() => dispatchCommand('Browse Storage', 'storage_list', { path: '/storage/emulated/0' }, false, true)} className="px-2.5 py-1.5 rounded bg-slate-800 text-slate-200">/sdcard</button>
-                <button onClick={() => dispatchCommand('Browse Downloads', 'storage_list', { path: '/storage/emulated/0/Download' }, false, true)} className="px-2.5 py-1.5 rounded bg-slate-800 text-slate-200">Download</button>
-                <button onClick={() => dispatchCommand('Browse DCIM', 'storage_list', { path: '/storage/emulated/0/DCIM' }, false, true)} className="px-2.5 py-1.5 rounded bg-slate-800 text-slate-200">DCIM</button>
-                <button onClick={() => dispatchCommand('Browse Storage', 'storage_list', { path: storagePath }, false, true)} className="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium">Load Directory</button>
-              </div>
-            </div>
-            <div className="font-mono text-[11px] px-2.5 py-1.5 rounded bg-slate-950 border border-slate-800 text-amber-300">{storagePath}</div>
-            <div className="max-h-64 overflow-y-auto divide-y divide-slate-800">
-              {storageEntries.map((entry) => (
-                <div key={entry.path} className="py-2 flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => entry.is_dir && dispatchCommand('Open Folder', 'storage_list', { path: entry.path }, false, true)}
-                    className={`flex items-center gap-2 text-left truncate ${entry.is_dir ? 'text-sky-300 hover:underline font-semibold' : 'text-slate-200'}`}
-                  >
-                    {entry.is_dir ? <FolderOpen className="w-4 h-4 text-amber-400 shrink-0" /> : <FileText className="w-4 h-4 text-slate-400 shrink-0" />}
-                    <span className="truncate">{entry.name}</span>
-                  </button>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {!entry.is_dir && <span className="text-slate-500 font-mono">{(entry.size_bytes / 1024).toFixed(1)} KB</span>}
-                    {!entry.is_dir && (
-                      <button onClick={() => dispatchCommand('Download File', 'storage_download', { path: entry.path }, false, true)} className="px-2 py-0.5 rounded bg-sky-600/20 text-sky-300">Download</button>
-                    )}
-                    <button
-                      onClick={() => {
-                        if (confirm(`Delete ${entry.path} from device?`)) {
-                          dispatchCommand('Delete File', 'storage_delete', { path: entry.path });
-                        }
-                      }}
-                      className="px-2 py-0.5 rounded bg-red-600/20 text-red-400"
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {storageEntries.length === 0 && <div className="text-slate-500 py-4 text-center">Click <strong>Load Directory</strong> to browse phone storage.</div>}
-            </div>
-          </div>
+          {/* Full-Featured Remote Storage & File Manager with Smart Lazy Loading & CRUD */}
+          <RemoteFileManager
+            device={device}
+            isRootedDevice={isRootedDevice}
+            socket={socket}
+            onFlash={flash}
+          />
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {/* Logged-in Accounts */}
@@ -1787,7 +1742,7 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-300">ALL DEVICES</span>
             </div>
             <textarea rows={2} value={lostMessage} onChange={(e) => setLostMessage(e.target.value)} className="w-full bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2.5 text-xs" />
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
               <button disabled={busyAction !== null} onClick={async () => { await apiFetch(`/api/v1/devices/${deviceId}/lock`, { method: 'POST' }); flash('Remote lock dispatched.', 'ok'); }} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"><Lock className="w-3.5 h-3.5" /> Remote Lock</button>
               <button
                 disabled={busyAction !== null}
@@ -1802,7 +1757,50 @@ export const DeviceDetailPage: React.FC<DeviceDetailProps> = ({ deviceId, curren
               </button>
               <button disabled={busyAction !== null} onClick={() => dispatchCommand('Locate Device', 'force_locate', {}, false)} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"><MapPin className="w-3.5 h-3.5" /> Fetch Location</button>
               <button disabled={busyAction !== null} onClick={() => dispatchCommand('Ring Recovery Alarm', 'ring_alarm', { duration_sec: 30 })} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium"><BellRing className="w-3.5 h-3.5" /> Ring Alarm</button>
-              <button disabled={busyAction !== null} onClick={() => dispatchCommand('Stop Alarm', 'stop_alarm')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-medium"><BellOff className="w-3.5 h-3.5" /> Stop Alarm</button>
+              <button disabled={busyAction !== null} onClick={() => { setFlashlightStrobe(false); dispatchCommand('Stop Alarm', 'stop_alarm'); }} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-xs font-medium"><BellOff className="w-3.5 h-3.5" /> Stop Alarm</button>
+              {device.platform === 'android' && (
+                <>
+                  <button
+                    disabled={busyAction !== null}
+                    onClick={() => {
+                      const next = !flashlightOn;
+                      setFlashlightOn(next);
+                      setFlashlightStrobe(false);
+                      dispatchCommand(next ? 'Flashlight ON' : 'Flashlight OFF', 'toggle_flashlight', { enabled: next }, false, true);
+                    }}
+                    className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition ${
+                      flashlightOn
+                        ? 'bg-yellow-500 hover:bg-yellow-400 text-slate-950 shadow-sm shadow-yellow-400/40'
+                        : 'bg-slate-800 hover:bg-slate-700 text-yellow-300 border border-yellow-500/40'
+                    }`}
+                  >
+                    {flashlightOn ? <Flashlight className="w-3.5 h-3.5" /> : <FlashlightOff className="w-3.5 h-3.5" />}
+                    {flashlightOn ? 'Flashlight: ON' : 'Flashlight: OFF'}
+                  </button>
+                  <button
+                    disabled={busyAction !== null}
+                    onClick={() => {
+                      const nextStrobe = !flashlightStrobe;
+                      setFlashlightStrobe(nextStrobe);
+                      if (!nextStrobe) setFlashlightOn(false);
+                      dispatchCommand(
+                        nextStrobe ? 'Flashlight SOS Strobe' : 'Stop Flashlight Strobe',
+                        'toggle_flashlight',
+                        nextStrobe ? { mode: 'strobe', duration_sec: 20 } : { mode: 'off' },
+                        false,
+                        true
+                      );
+                    }}
+                    className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition ${
+                      flashlightStrobe
+                        ? 'bg-orange-500 hover:bg-orange-400 text-white animate-pulse'
+                        : 'bg-slate-800 hover:bg-slate-700 text-amber-300'
+                    }`}
+                  >
+                    <Zap className="w-3.5 h-3.5" /> {flashlightStrobe ? 'Stop SOS Strobe' : 'Flash Strobe (20s)'}
+                  </button>
+                </>
+              )}
               <button disabled={busyAction !== null} onClick={() => dispatchCommand('Sync Telemetry', 'sync_telemetry')} className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-medium"><Radio className="w-3.5 h-3.5" /> Force Sync Now</button>
             </div>
           </div>

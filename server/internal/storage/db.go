@@ -16,9 +16,16 @@ import (
 
 type Store struct {
 	db      *sql.DB
+	dbMu    sync.RWMutex
 	dbPath  string
 	dataDir string
 	auditMu sync.Mutex
+}
+
+func (s *Store) getDB() *sql.DB {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return s.db
 }
 
 func Open(dataDir string) (*Store, error) {
@@ -349,6 +356,8 @@ func (s *Store) RestoreBackup(filename string) error {
 		return fmt.Errorf("backup integrity check failed: %v (%s)", err, integrity)
 	}
 
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
 	if err := s.db.Close(); err != nil {
 		return err
 	}

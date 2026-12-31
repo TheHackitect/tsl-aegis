@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Shield, LayoutDashboard, Smartphone, Map, ShieldAlert, Key, Settings, BookOpen,
   Rocket, Sun, Moon, LogOut, Search, Menu, X, Wifi, WifiOff, Battery, Laptop, Plus, Trash2,
+  DownloadCloud, RefreshCw, CheckSquare, Square,
 } from 'lucide-react';
 import { AdminSocket, apiFetch, clearTokens, getAccessToken } from './api/client';
 import type { Device, DeviceGroup, FleetSummary, Geofence, User } from './types/aegis';
@@ -33,6 +34,22 @@ export const App: React.FC = () => {
   const [platformFilter, setPlatformFilter] = useState('all');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [toast, setToast] = useState('');
+  const [latestRelease, setLatestRelease] = useState<{ version?: string; tag_name?: string; client_apk_url?: string } | null>(null);
+  const [bulkUpdating, setBulkUpdating] = useState(false);
+  const [fleetUpdateReport, setFleetUpdateReport] = useState<{
+    target_version?: string;
+    results: Array<{
+      device_id: string;
+      name: string;
+      platform: string;
+      current_version: string;
+      online: boolean;
+      delivered: boolean;
+      command_id?: string;
+      skipped_reason?: string;
+      live_status?: string;
+    }>;
+  } | null>(null);
 
   // New Geofence form state
   const [gfName, setGfName] = useState('');
@@ -121,6 +138,17 @@ export const App: React.FC = () => {
           setToast(`Alert: ${env.payload.title}`);
           setTimeout(() => setToast(''), 5000);
         }
+      } else if (env.type === 'command.result' && env.payload?.command_id) {
+        const cid = env.payload.command_id;
+        const msg = env.payload.stdout || env.payload.stderr || env.payload.status;
+        setFleetUpdateReport((prev) => {
+          if (!prev) return prev;
+          const idx = prev.results.findIndex((r) => r.command_id === cid);
+          if (idx < 0) return prev;
+          const next = [...prev.results];
+          next[idx] = { ...next[idx], live_status: `${env.payload.status}: ${String(msg).slice(0, 120)}` };
+          return { ...prev, results: next };
+        });
       }
     });
     return () => {
@@ -180,6 +208,22 @@ export const App: React.FC = () => {
     { key: 'guides', label: 'Guides & Docs', icon: <BookOpen className="w-4 h-4" /> },
   ];
 
+  useEffect(() => {
+    if (!user || nav !== 'devices') return;
+    apiFetch<any>('/api/v1/updates/latest').then((rel) => setLatestRelease(rel)).catch(() => {});
+  }, [user, nav]);
+
+  const isOutdatedVersion = (installed?: string, latest?: string): boolean => {
+    if (!latest) return false;
+    const parse = (v: string) => v.trim().replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+    const a = parse(installed || '0.0.0');
+    const b = parse(latest);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if ((b[i] || 0) !== (a[i] || 0)) return (b[i] || 0) > (a[i] || 0);
+    }
+    return false;
+  };
+
   const handleBulk = async (action: 'ping' | 'sync_telemetry') => {
     if (selectedIds.length === 0) return;
     await apiFetch('/api/v1/devices/bulk', {
@@ -188,6 +232,54 @@ export const App: React.FC = () => {
     });
     setToast(`Dispatched ${action} to ${selectedIds.length} device(s).`);
     setSelectedIds([]);
+  };
+
+  const handleFleetSelfUpdate = async (mode: 'selected' | 'all_online' | 'all', forceReinstall = false) => {
+    const targetDesc =
+      mode === 'selected'
+        ? `${selectedIds.length} selected device(s)`
+        : mode === 'all_online'
+          ? 'ALL online Android devices'
+          : 'ALL enrolled Android devices (offline devices will update when reconnected)';
+    const verLabel = latestRelease?.version ? ` to v${latestRelease.version}` : ' to latest GitHub release';
+    if (!confirm(`Remotely trigger silent OTA self-update${verLabel} on ${targetDesc}?\n\nDevice Owner & Rooted phones will install silently in-place and reconnect automatically.`)) {
+      return;
+    }
+    setBulkUpdating(true);
+    try {
+      const body: Record<string, any> = {
+        action: 'self_update',
+        platform: 'android',
+        force: forceReinstall,
+      };
+      if (latestRelease?.client_apk_url) body.apk_url = latestRelease.client_apk_url;
+      if (mode === 'selected') {
+        body.device_ids = selectedIds;
+      } else {
+        body.all_devices = true;
+        body.online_only = mode === 'all_online';
+      }
+      const res = await apiFetch<{
+        processed: number;
+        delivered_live: number;
+        queued_offline: number;
+        skipped: number;
+        target_version?: string;
+        results: any[];
+      }>('/api/v1/devices/bulk', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      setFleetUpdateReport({ target_version: res.target_version || latestRelease?.version, results: res.results || [] });
+      setToast(
+        `OTA Self-Update dispatched: ${res.delivered_live} live, ${res.queued_offline} queued offline${res.skipped ? `, ${res.skipped} skipped` : ''}.`
+      );
+      if (mode === 'selected') setSelectedIds([]);
+    } catch (e: any) {
+      setToast(`Fleet self-update failed: ${e.message}`);
+    } finally {
+      setBulkUpdating(false);
+    }
   };
 
   return (
@@ -326,6 +418,126 @@ export const App: React.FC = () => {
             </div>
           ) : nav === 'devices' ? (
             <div className="space-y-4">
+              {/* Fleet OTA Self-Update Command Bar */}
+              <div className="p-3.5 rounded-xl bg-slate-900/90 border border-sky-500/30 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-lg bg-sky-500/15 text-sky-400"><DownloadCloud className="w-4 h-4" /></div>
+                  <div>
+                    <div className="font-semibold text-slate-100">
+                      Remote Fleet OTA Self-Update
+                      {latestRelease?.version && (
+                        <span className="ml-2 px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-mono text-[10px]">
+                          Latest: v{latestRelease.version}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Trigger unattended silent in-place self-updates across selected or all Android devices (no manual tap needed on DO/Root).
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      apiFetch<any>('/api/v1/updates/latest?force=true').then((rel) => {
+                        setLatestRelease(rel);
+                        setToast(`Checked GitHub Releases: latest is v${rel.version}`);
+                      }).catch((e: any) => setToast(e.message));
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Check Release
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allAndroidIds = filteredDevices.filter((d) => d.platform === 'android').map((d) => d.id);
+                      setSelectedIds(selectedIds.length === allAndroidIds.length ? [] : allAndroidIds);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
+                  >
+                    {selectedIds.length > 0 ? <CheckSquare className="w-3.5 h-3.5 text-sky-400" /> : <Square className="w-3.5 h-3.5" />}
+                    {selectedIds.length > 0 ? `Selected (${selectedIds.length})` : 'Select All'}
+                  </button>
+                  {latestRelease?.version && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const outdated = filteredDevices
+                          .filter((d) => d.platform === 'android' && isOutdatedVersion(d.app_version, latestRelease.version))
+                          .map((d) => d.id);
+                        setSelectedIds(outdated);
+                        if (outdated.length === 0) setToast(`All Android devices are already on v${latestRelease.version}!`);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-600/20 border border-amber-500/40 hover:bg-amber-600/30 text-amber-300 font-medium"
+                    >
+                      Select Outdated ({filteredDevices.filter((d) => d.platform === 'android' && isOutdatedVersion(d.app_version, latestRelease.version)).length})
+                    </button>
+                  )}
+                  {selectedIds.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkUpdating}
+                      onClick={() => handleFleetSelfUpdate('selected', false)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5"
+                    >
+                      <DownloadCloud className="w-3.5 h-3.5" /> Update Selected ({selectedIds.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={bulkUpdating}
+                    onClick={() => handleFleetSelfUpdate('all_online', false)}
+                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5"
+                  >
+                    <DownloadCloud className="w-3.5 h-3.5" /> Update All Online
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkUpdating}
+                    onClick={() => handleFleetSelfUpdate('all', false)}
+                    className="px-2.5 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium"
+                    title="Queues self-update for every Android device, including offline ones when they reconnect"
+                  >
+                    Update All Fleet
+                  </button>
+                </div>
+              </div>
+
+              {fleetUpdateReport && (
+                <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold text-emerald-300 flex items-center gap-2">
+                      <DownloadCloud className="w-4 h-4" />
+                      Live Fleet Self-Update Status {fleetUpdateReport.target_version ? `(Target: v${fleetUpdateReport.target_version})` : ''}
+                    </div>
+                    <button onClick={() => setFleetUpdateReport(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+                  </div>
+                  <div className="divide-y divide-slate-800 max-h-52 overflow-y-auto">
+                    {fleetUpdateReport.results.map((r) => (
+                      <div key={r.device_id} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-semibold text-slate-200">{r.name}</span>
+                          <span className="ml-2 font-mono text-[10px] text-slate-400">v{r.current_version || '0.0.0'}</span>
+                        </div>
+                        <div className="text-[11px]">
+                          {r.skipped_reason ? (
+                            <span className="text-slate-500">Skipped: {r.skipped_reason}</span>
+                          ) : r.live_status ? (
+                            <span className="text-emerald-400 font-medium">{r.live_status}</span>
+                          ) : r.delivered ? (
+                            <span className="text-sky-400">Dispatched live — downloading &amp; installing...</span>
+                          ) : (
+                            <span className="text-amber-400">Queued (will self-update when online)</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
@@ -395,6 +607,12 @@ export const App: React.FC = () => {
                         )}
                         {d.root_status === 'rooted' && <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400">Rooted</span>}
                         {d.device_owner && <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400">Device Owner</span>}
+                        <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono">v{d.app_version || '1.0.0'}</span>
+                        {d.platform === 'android' && isOutdatedVersion(d.app_version, latestRelease?.version) && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-semibold">
+                            Update → v{latestRelease?.version}
+                          </span>
+                        )}
                         {grp && <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-400">{grp.name}</span>}
                       </div>
 

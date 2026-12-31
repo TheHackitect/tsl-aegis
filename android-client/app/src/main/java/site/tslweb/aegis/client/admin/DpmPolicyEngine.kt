@@ -1120,19 +1120,28 @@ object DpmPolicyEngine {
         return try {
             val installer = context.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                params.setPackageSource(PackageInstaller.PACKAGE_SOURCE_STORE)
+            }
             val sessionId = installer.createSession(params)
             val session = installer.openSession(sessionId)
             session.openWrite("aegis_pkg", 0, apkFile.length()).use { out ->
                 FileInputStream(apkFile).use { input -> input.copyTo(out) }
                 session.fsync(out)
             }
-            val intent = Intent("site.tslweb.aegis.INSTALL_COMMIT").setPackage(context.packageName)
-            val pi = PendingIntent.getBroadcast(
-                context,
-                sessionId,
-                intent,
+            // Explicit component Intent is REQUIRED for FLAG_MUTABLE PendingIntent on Android 14+ (API 34+)!
+            val intent = Intent(context, site.tslweb.aegis.client.service.PackageReplacedReceiver::class.java).apply {
+                action = site.tslweb.aegis.client.service.PackageReplacedReceiver.ACTION_INSTALL_COMMIT
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getBroadcast(context, sessionId, intent, flags)
             session.commit(pi.intentSender)
             session.close()
             true

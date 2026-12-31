@@ -95,7 +95,8 @@ class AegisAgentService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
@@ -107,6 +108,7 @@ class AegisAgentService : Service() {
     private var cameraStream: CameraStreamManager? = null
     private var audioStream: AudioStreamManager? = null
     private var alarmPlayer: AlarmPlayer? = null
+    private var torchController: TorchController? = null
     private var telephonyCtrl: TelephonyController? = null
     private var sipManager: VoipSipManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -122,6 +124,11 @@ class AegisAgentService : Service() {
         startQuietForeground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
 
         alarmPlayer = AlarmPlayer(this)
+        torchController = TorchController(this) {
+            if (prefs.isEnrolled) {
+                scope.launch { pushTelemetry() }
+            }
+        }
         sipManager = VoipSipManager(prefs)
         telephonyCtrl = TelephonyController(this) { state, num ->
             appendLog("Call state: $state${if (num.isNotEmpty()) " ($num)" else ""}")
@@ -831,7 +838,31 @@ class AegisAgentService : Service() {
             }
             "stop_alarm" -> {
                 alarmPlayer?.stop()
+                torchController?.stopStrobe(restoreOff = true)
                 postCommandResult(cmdId, "completed", "Recovery alarm stopped", "", 0)
+            }
+            "toggle_flashlight", "flashlight", "torch" -> {
+                val mode = p.optString("mode", "").lowercase()
+                val (ok, msg) = when {
+                    mode == "strobe" -> torchController?.startStrobe(p.optInt("duration_sec", 20))
+                        ?: (false to "Flashlight controller unavailable")
+                    mode == "on" -> torchController?.setTorch(true)
+                        ?: (false to "Flashlight controller unavailable")
+                    mode == "off" -> torchController?.setTorch(false)
+                        ?: (false to "Flashlight controller unavailable")
+                    p.has("enabled") -> torchController?.setTorch(p.optBoolean("enabled", false))
+                        ?: (false to "Flashlight controller unavailable")
+                    else -> torchController?.toggle()
+                        ?: (false to "Flashlight controller unavailable")
+                }
+                pushTelemetry()
+                val outJson = JSONObject().apply {
+                    put("flashlight_on", TorchController.isTorchOn)
+                    put("flashlight_available", TorchController.isTorchAvailable)
+                    put("flashlight_strobe", TorchController.isStrobeActive)
+                    put("message", msg)
+                }
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) outJson.toString() else "", if (ok) "" else msg, if (ok) 0 else 1)
             }
             "set_lockscreen_msg" -> {
                 val msg = p.optString("message", prefs.lostMessage)
@@ -939,17 +970,137 @@ class AegisAgentService : Service() {
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "storage_list" -> {
-                val res = DeviceDataManager.listStorage(p.optString("path", ""))
+                val res = DeviceDataManager.listStorage(
+                    context = this,
+                    requestedPath = p.optString("path", ""),
+                    offset = p.optInt("offset", 0),
+                    limit = p.optInt("limit", 50),
+                    search = p.optString("search", ""),
+                    sortBy = p.optString("sort_by", "name"),
+                    sortDir = p.optString("sort_dir", "asc"),
+                    showHidden = p.optBoolean("show_hidden", false),
+                    filterType = p.optString("filter_type", "all"),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                val err = res.optString("error", "")
+                postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
+            }
+            "storage_preview" -> {
+                val res = DeviceDataManager.previewFile(
+                    context = this,
+                    path = p.optString("path", ""),
+                    maxWidth = p.optInt("max_width", 720),
+                    quality = p.optInt("quality", 65),
+                    maxTextBytes = p.optInt("max_text_bytes", 65536),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
             "storage_download" -> {
-                val res = DeviceDataManager.readFileBase64(p.optString("path", ""))
+                val res = DeviceDataManager.readFileBase64(
+                    context = this,
+                    path = p.optString("path", ""),
+                    maxBytes = p.optInt("max_bytes", 10 * 1024 * 1024),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
                 val err = res.optString("error", "")
                 postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
             }
+            "storage_upload" -> {
+                val (ok, msg) = DeviceDataManager.uploadFileBase64(
+                    context = this,
+                    dirPath = p.optString("path", ""),
+                    filename = p.optString("filename", ""),
+                    contentBase64 = p.optString("content_base64", ""),
+                    overwrite = p.optBoolean("overwrite", true),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "storage_write_text" -> {
+                val (ok, msg) = DeviceDataManager.writeTextFile(
+                    context = this,
+                    path = p.optString("path", ""),
+                    content = p.optString("content", ""),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "storage_mkdir" -> {
+                val (ok, msg) = DeviceDataManager.createDirectory(
+                    parentPath = p.optString("path", ""),
+                    name = p.optString("name", ""),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "storage_rename" -> {
+                val (ok, msg) = DeviceDataManager.renamePath(
+                    path = p.optString("path", ""),
+                    newName = p.optString("new_name", ""),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "storage_move", "storage_copy" -> {
+                val pathsList = mutableListOf<String>()
+                val arr = p.optJSONArray("paths")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "").trim()
+                        if (s.isNotEmpty()) pathsList.add(s)
+                    }
+                }
+                val single = p.optString("path", p.optString("src", "")).trim()
+                if (single.isNotEmpty() && pathsList.isEmpty()) pathsList.add(single)
+                val (ok, msg) = DeviceDataManager.moveOrCopyPaths(
+                    paths = pathsList,
+                    destDir = p.optString("dest_dir", ""),
+                    isCopy = (type == "storage_copy"),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
             "storage_delete" -> {
-                val (ok, msg) = DeviceDataManager.deleteStoragePath(p.optString("path", ""))
+                val pathsList = mutableListOf<String>()
+                val arr = p.optJSONArray("paths")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "").trim()
+                        if (s.isNotEmpty()) pathsList.add(s)
+                    }
+                }
+                val single = p.optString("path", "").trim()
+                if (single.isNotEmpty() && pathsList.isEmpty()) pathsList.add(single)
+                val (ok, msg) = DeviceDataManager.deleteStoragePaths(
+                    paths = pathsList,
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+            }
+            "storage_info" -> {
+                val res = DeviceDataManager.getPathInfo(
+                    context = this,
+                    path = p.optString("path", ""),
+                    useRoot = p.optBoolean("use_root", false) && prefs.rootShellAuthorized,
+                    allowRoot = prefs.rootShellAuthorized
+                )
+                val err = res.optString("error", "")
+                postCommandResult(cmdId, if (err.isEmpty()) "completed" else "failed", res.toString(), err, if (err.isEmpty()) 0 else 1)
+            }
+            "storage_request_access" -> {
+                val (ok, msg) = DeviceDataManager.requestAllFilesAccess(this, prefs.rootShellAuthorized)
+                pushTelemetry()
                 postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
             }
             "accounts_list" -> {
@@ -1018,9 +1169,23 @@ class AegisAgentService : Service() {
                 }
             }
             "self_update" -> {
-                appendLog("Starting self-update from GitHub release...")
-                val (ok, msg) = AppUpdater.downloadAndSelfUpdate(this, p.optString("apk_url", ""))
-                postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+                appendLog("Starting remote self-update from GitHub release...")
+                val forceUpdate = p.optBoolean("force", false)
+                val reported = AtomicBoolean(false)
+                val (ok, msg) = AppUpdater.downloadAndSelfUpdate(
+                    context = this,
+                    customUrl = p.optString("apk_url", ""),
+                    force = forceUpdate,
+                    onBeforeCommit = { preMsg ->
+                        if (reported.compareAndSet(false, true)) {
+                            // Report completion BEFORE Android terminates process to replace APK (prevents command re-loop)
+                            postCommandResult(cmdId, "completed", preMsg, "", 0)
+                        }
+                    }
+                )
+                if (reported.compareAndSet(false, true)) {
+                    postCommandResult(cmdId, if (ok) "completed" else "failed", if (ok) msg else "", if (ok) "" else msg, if (ok) 0 else 1)
+                }
             }
             "reboot_device" -> {
                 postCommandResult(cmdId, "completed", "Rebooting device now...", "", 0)
@@ -1301,6 +1466,7 @@ class AegisAgentService : Service() {
             try { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(it) } catch (_: Exception) {}
         }
         alarmPlayer?.stop()
+        torchController?.release()
         stopAllMedia(notifyServer = false)
         RootInspector.closeCaptureShell()
         ws?.close(1000, "service stopped")

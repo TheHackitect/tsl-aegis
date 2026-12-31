@@ -566,7 +566,12 @@ class MainActivity : AppCompatActivity() {
                             Manifest.permission.CALL_PHONE,
                             Manifest.permission.READ_CONTACTS
                         )
-                        if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                            perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+                            perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+                            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+                        }
                         permLauncher.launch(perms.toTypedArray())
                     }
                     refreshAll(force = true)
@@ -580,6 +585,11 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 showBanner("Open Settings -> Accessibility manually: ${e.message}", false)
             }
+        }
+        addControlBtn(switchCard, "Grant All Files Access (Full Remote File Manager)", "#D97706") {
+            val (ok, msg) = site.tslweb.aegis.client.core.DeviceDataManager.requestAllFilesAccess(this, prefs.rootShellAuthorized)
+            showBanner(msg, ok)
+            refreshAll(force = true)
         }
         addControlBtn(switchCard, "Grant App Usage Access (Screen Time Analytics)", "#1E293B") {
             try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) {}
@@ -925,6 +935,7 @@ class MainActivity : AppCompatActivity() {
             appendLine("Device Admin : ${if (AegisDeviceAdminReceiver.isAdminActive(this@MainActivity)) "ACTIVE" else "INACTIVE"}")
             appendLine("Device Owner : ${if (snap.deviceOwner) "PROTECTED (Full MDM)" else "Not Provisioned"}")
             appendLine("Root Access  : ${snap.rootStatus} (${if (prefs.rootShellAuthorized) "Authorized" else "Disabled"})")
+            appendLine("All Files FS : ${if (site.tslweb.aegis.client.core.DeviceDataManager.hasAllFilesAccess()) "FULL ACCESS ACTIVE" else "Limited (Tap Grant All Files Access)"}")
             append("Accessibility: ${if (AegisRemoteControlService.instance != null) "ACTIVE (Unrooted Tap/Nav Ready)" else "Disabled"}")
         }
 

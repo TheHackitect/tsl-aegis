@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const AppVersion = "1.5.3"
+const AppVersion = "1.6.0"
 
 // Config holds runtime server configuration loaded from environment variables.
 type Config struct {

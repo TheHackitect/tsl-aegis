@@ -11,8 +11,8 @@ android {
         applicationId = "site.tslweb.aegis.admin"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.5.3"
+        versionCode = 10
+        versionName = "1.6.0"
     }
 
     buildFeatures {

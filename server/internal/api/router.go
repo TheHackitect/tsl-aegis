@@ -277,7 +277,7 @@ func (s *Server) requireDeviceAuth(next http.HandlerFunc) http.Handler {
 			writeError(w, http.StatusInternalServerError, "device credential error")
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "unable to read body")
 			return
@@ -366,7 +366,7 @@ func clientIP(r *http.Request) string {
 
 func readJSON(r *http.Request, dst any) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024))
+	dec := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024))
 	return dec.Decode(dst)
 }
 

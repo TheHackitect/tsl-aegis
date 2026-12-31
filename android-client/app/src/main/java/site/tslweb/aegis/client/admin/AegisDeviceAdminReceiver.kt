@@ -76,6 +76,9 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+                perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+                perms.add(Manifest.permission.READ_MEDIA_AUDIO)
             }
 
             val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -96,18 +99,27 @@ class AegisDeviceAdminReceiver : DeviceAdminReceiver() {
                     } catch (_: Exception) {}
                 }
                 if (allowRootFallback && RootInspector.detectRootStatus(allowSuProbe = false) == "rooted") {
-                    RootInspector.runCommand(
-                        "appops set ${context.packageName} GET_USAGE_STATS allow; appops set ${context.packageName} MANAGE_EXTERNAL_STORAGE allow",
-                        asRoot = true,
-                        timeoutSec = 10
-                    )
+                    val ops = buildString {
+                        append("appops set ${context.packageName} GET_USAGE_STATS allow")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            append("; appops set ${context.packageName} MANAGE_EXTERNAL_STORAGE allow")
+                            append("; appops set --uid ${context.packageName} MANAGE_EXTERNAL_STORAGE allow")
+                        }
+                    }
+                    RootInspector.runCommand(ops, asRoot = true, timeoutSec = 10)
                 }
                 return true to "Granted $granted/${perms.size} runtime permissions via Android Device Owner policy."
             }
 
             if (allowRootFallback && RootInspector.hasSuBinary()) {
-                val cmds = perms.joinToString("; ") { "pm grant ${context.packageName} $it" } +
-                    "; appops set ${context.packageName} GET_USAGE_STATS allow; appops set ${context.packageName} MANAGE_EXTERNAL_STORAGE allow"
+                val extraOps = buildString {
+                    append("; appops set ${context.packageName} GET_USAGE_STATS allow")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        append("; appops set ${context.packageName} MANAGE_EXTERNAL_STORAGE allow")
+                        append("; appops set --uid ${context.packageName} MANAGE_EXTERNAL_STORAGE allow")
+                    }
+                }
+                val cmds = perms.joinToString("; ") { "pm grant ${context.packageName} $it" } + extraOps
                 val res = RootInspector.runCommand(cmds, asRoot = true, timeoutSec = 20)
                 if (res.exitCode == 0) {
                     return true to "Granted runtime permissions & usage/storage ops via authorized root."
