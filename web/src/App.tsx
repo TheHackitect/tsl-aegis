@@ -157,6 +157,11 @@ export const App: React.FC = () => {
     };
   }, [user]);
 
+  useEffect(() => {
+    if (!user || nav !== 'devices') return;
+    apiFetch<any>('/api/v1/updates/latest').then((rel) => setLatestRelease(rel)).catch(() => {});
+  }, [user, nav]);
+
   const filteredDevices = useMemo(() => {
     return devices.filter((d) => {
       if (platformFilter !== 'all' && d.platform !== platformFilter) return false;
@@ -207,11 +212,6 @@ export const App: React.FC = () => {
     { key: 'settings', label: 'Users & Settings', icon: <Settings className="w-4 h-4" /> },
     { key: 'guides', label: 'Guides & Docs', icon: <BookOpen className="w-4 h-4" /> },
   ];
-
-  useEffect(() => {
-    if (!user || nav !== 'devices') return;
-    apiFetch<any>('/api/v1/updates/latest').then((rel) => setLatestRelease(rel)).catch(() => {});
-  }, [user, nav]);
 
   const isOutdatedVersion = (installed?: string, latest?: string): boolean => {
     if (!latest) return false;
